@@ -306,6 +306,8 @@ impl Paths {
             let _pipelines = crate::StartupSpan::new("vello-paths-pipelines");
             renderer.vello_mut()?;
         }
+        let anchored = oxreact_canvas::anchor_atlas(&scene);
+        let scene = anchored.unwrap_or(scene);
         crate::timing::gpu_wait(device, crate::timing::Stage::SyncWait);
         let raster = crate::timing::span(crate::timing::Stage::Paths);
         renderer.vello_mut()?.render_to_texture(

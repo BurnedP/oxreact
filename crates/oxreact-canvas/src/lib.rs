@@ -8,7 +8,7 @@ mod wire;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use oxreact_types::{DocumentId, NodeId, fragment::Filter, render::FontInstanceId};
@@ -148,6 +148,49 @@ impl Default for State {
             filters: Arc::new([]),
         }
     }
+}
+
+/// Experiment, not a setting: `1` keeps Vello's image atlas alive across
+/// scenes that draw no image (see [`anchor_atlas`]).
+pub const KEEP_ATLAS_ENV: &str = "OXREACT_VELLO_KEEP_ATLAS";
+
+fn keep_atlas() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var(KEEP_ATLAS_ENV).is_ok_and(|value| value.trim() == "1"))
+}
+
+/// A 1x1 transparent image, resident in every Vello image atlas that has
+/// drawn it.
+fn atlas_anchor() -> &'static ImageData {
+    static ANCHOR: OnceLock<ImageData> = OnceLock::new();
+    ANCHOR.get_or_init(|| ImageData {
+        data: Blob::new(Arc::new([0u8; 4])),
+        format: ImageFormat::Rgba8,
+        alpha_type: ImageAlphaType::Alpha,
+        width: 1,
+        height: 1,
+    })
+}
+
+/// With [`KEEP_ATLAS_ENV`] on, a copy of a scene that draws no image, with a
+/// transparent 1x1 image added; otherwise `None`.
+///
+/// Vello 0.12 resolves a scene without image patches to a 0x0 image atlas
+/// and replaces its persistent atlas with a 1x1 texture. The next scene
+/// with images allocates the full atlas again and copies every image back
+/// into it. One resident image keeps the scene off that path, so the atlas
+/// and its contents stay. Drawing a transparent pixel source-over changes
+/// nothing.
+pub fn anchor_atlas(scene: &Scene) -> Option<Scene> {
+    if !keep_atlas() || !scene.encoding().resources.patches.is_empty() {
+        return None;
+    }
+    let mut anchored = scene.clone();
+    anchored.draw_image(
+        image_brush(atlas_anchor(), ImageQuality::Low, 1.0),
+        Affine::IDENTITY,
+    );
+    Some(anchored)
 }
 
 /// The canvas renderer of one window. It owns the window's only Vello
@@ -416,6 +459,8 @@ impl Renderer {
             documents,
         } = self;
         let vello = vello.as_mut().expect("a submit builds Vello first");
+        let anchored = anchor_atlas(scene);
+        let scene = anchored.as_ref().unwrap_or(scene);
         timing::gpu_wait(device, timing::Stage::SyncWait);
         let raster = timing::span(timing::Stage::Vello);
         vello.render_to_texture(
