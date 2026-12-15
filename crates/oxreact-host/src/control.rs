@@ -674,6 +674,7 @@ fn handle_line(bytes: &[u8], reply_timeout: Duration, submit: &impl Fn(Call) -> 
             | "frame.waitIdle"
             | "frame.nextPresented"
             | "frame.screenshot"
+            | "memory.sample"
             | "a11y.dump"
             | "overlays.set"
             | "overlays.get"
@@ -901,6 +902,22 @@ mod tests {
         };
         assert!(input.validate().is_ok());
         assert!(matches!(input.into_event(), Ime::Preedit(_, Some((6, 6)))));
+    }
+
+    #[test]
+    fn memory_sample_reaches_the_window() {
+        let response = handle_line(
+            br#"{"jsonrpc":"2.0","id":9,"method":"memory.sample"}"#,
+            &|call| {
+                assert!(matches!(call.request, Request::MemorySample {}));
+                send(call.reply, Ok(json!({ "gpu": {} })));
+                true
+            },
+        );
+        assert_eq!(
+            response,
+            json!({ "jsonrpc": "2.0", "id": 9, "result": { "gpu": {} } })
+        );
     }
 
     #[test]
