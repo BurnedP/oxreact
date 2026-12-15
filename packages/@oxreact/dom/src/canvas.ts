@@ -32,11 +32,18 @@ export type CanvasHost = {
   canvasEncodeSync(id: number, mime: Mime, quality?: number): ArrayBuffer;
   canvasEncode(id: number, mime: Mime, quality?: number): Promise<ArrayBuffer>;
   postTask(callback: () => void): void;
+  /** Reports a change in bitmap bytes held outside the JS heap. */
+  canvasExternalMemory?(delta: number): void;
 };
 
 type Installation = { host: CanvasHost; global: Record<PropertyKey, unknown> };
 const installations = new WeakMap<Journal, Installation>();
-const canvases = new WeakMap<HTMLCanvasElement, { sized: boolean; context?: CanvasRenderingContext2D }>();
+type Bitmap = { host: CanvasHost; bytes: number };
+const canvases = new WeakMap<HTMLCanvasElement, { sized: boolean; context?: CanvasRenderingContext2D; bitmap?: Bitmap }>();
+// A canvas's bitmap lives on the GPU, outside the JS heap. Reporting its
+// bytes lets the engine collect unreachable canvases under that pressure,
+// and collection gives the bytes back.
+const bitmaps = new FinalizationRegistry<Bitmap>(bitmap => bitmap.host.canvasExternalMemory?.(-bitmap.bytes));
 
 function canvasState(canvas: HTMLCanvasElement) {
   let state = canvases.get(canvas);
@@ -57,9 +64,23 @@ export function resizeCanvas(canvas: HTMLCanvasElement): void {
   const journal = canvasJournal(canvas);
   if (journal !== null) {
     journal.record(Opcode.CanvasSize, nodeId(canvas), canvas.width, canvas.height);
+    reportBitmap(canvas, state);
   }
   state.sized = true;
   state.context?.[reset]();
+}
+
+function reportBitmap(canvas: HTMLCanvasElement, state: ReturnType<typeof canvasState>): void {
+  const host = canvasHost(canvas)?.host;
+  if (typeof host?.canvasExternalMemory !== "function") return;
+  if (state.bitmap === undefined) {
+    state.bitmap = { host, bytes: 0 };
+    bitmaps.register(canvas, state.bitmap);
+  }
+  const bytes = canvas.width * canvas.height * 4;
+  const delta = bytes - state.bitmap.bytes;
+  state.bitmap.bytes = bytes;
+  if (delta !== 0) host.canvasExternalMemory(delta);
 }
 
 function ensureSize(canvas: HTMLCanvasElement): void {

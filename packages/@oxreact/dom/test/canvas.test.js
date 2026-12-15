@@ -2,6 +2,8 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import v8 from "node:v8";
+import vm from "node:vm";
 
 import { createDocument, flushDocument, hasPendingRecords, installCanvas, installDOM } from "../dist/index.js";
 import { Journal, Opcode } from "../dist/journal.js";
@@ -51,6 +53,7 @@ function setup() {
   const journalRecords = [];
   const calls = [];
   const tasks = [];
+  const external = [];
   const buffers = new Map();
   let stageId = 0;
   let reject = false;
@@ -113,11 +116,12 @@ function setup() {
       return Uint8Array.of(8, 9).buffer;
     },
     postTask(callback) { tasks.push(callback); },
+    canvasExternalMemory(delta) { external.push(delta); },
   });
   const canvas = document.createElement("canvas");
   const context = canvas.getContext("2d", { willReadFrequently: true });
   return { global, document, canvas, context, calls, tasks, submissions, journalRecords,
-    journal, rejectNext: () => { reject = true; } };
+    journal, external, rejectNext: () => { reject = true; } };
 }
 
 test("canvas dimensions, state restoration and geometry are recorded in JCV1", () => {
@@ -455,4 +459,33 @@ test("an automatic journal flush can retry a sealed canvas submission", () => {
   assert.equal(hasPendingRecords(document), false);
   assert.equal(submissions.length, 1);
   assert.deepEqual(stream(submissions[0].bytes).map(({ op }) => op), [14]);
+});
+
+test("canvas bitmap bytes are reported as external memory and given back on collection", async () => {
+  v8.setFlagsFromString("--expose-gc");
+  const gc = vm.runInNewContext("gc");
+  const { document, canvas, external } = setup();
+  const sum = () => external.reduce((total, delta) => total + delta, 0);
+  assert.deepEqual(external, [300 * 150 * 4]);
+  canvas.width = 1000;
+  canvas.height = 700;
+  assert.deepEqual(external.slice(1), [(1000 - 300) * 150 * 4, 1000 * (700 - 150) * 4]);
+  canvas.width = 1000;
+  assert.equal(external.length, 3, "an unchanged size reports nothing");
+  assert.equal(sum(), 1000 * 700 * 4);
+
+  (() => {
+    for (let count = 0; count < 50; count++) {
+      const scratch = document.createElement("canvas");
+      scratch.width = 200;
+      scratch.height = 100;
+      scratch.getContext("2d");
+    }
+  })();
+  assert.equal(sum(), 1000 * 700 * 4 + 50 * 200 * 100 * 4);
+  for (let attempt = 0; attempt < 20 && sum() > 1000 * 700 * 4; attempt++) {
+    gc();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(sum(), 1000 * 700 * 4, "collected canvases give their bytes back");
 });

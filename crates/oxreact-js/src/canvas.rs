@@ -124,6 +124,10 @@ pub(crate) fn install(
         ("canvasReadback", Function::new(scope, readback)),
         ("canvasEncodeSync", Function::new(scope, encode_sync)),
         ("canvasEncode", Function::new(scope, encode_async)),
+        (
+            "canvasExternalMemory",
+            Function::new(scope, external_memory),
+        ),
     ] {
         set(scope, host, name, callback?.into())?;
     }
@@ -135,6 +139,30 @@ fn backend<'a>(scope: &'a mut PinScope<'_, '_>) -> &'a mut dyn CanvasBackend {
         .context_slot_mut::<Backend>()
         .expect("canvas bindings installed")
         .0
+}
+
+/// Count a canvas bitmap's bytes, held on the GPU, as V8 external memory,
+/// so that allocation pressure from unreachable canvases triggers garbage
+/// collection. The DOM reports each resize and gives the bytes back when it
+/// collects the canvas.
+fn external_memory(
+    scope: &mut PinScope<'_, '_>,
+    args: FunctionCallbackArguments<'_>,
+    _result: ReturnValue<'_>,
+) {
+    let Some(delta) = args
+        .get(0)
+        .number_value(scope)
+        .filter(|delta| delta.is_finite() && delta.fract() == 0.0)
+    else {
+        throw(
+            scope,
+            "canvasExternalMemory expects a whole number of bytes",
+            false,
+        );
+        return;
+    };
+    scope.adjust_amount_of_external_allocated_memory(delta as i64);
 }
 
 fn stage_bytes(
