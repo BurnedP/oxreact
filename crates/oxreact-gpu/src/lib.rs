@@ -3,6 +3,7 @@
 //! per platform: Vulkan on Linux, Metal on macOS, Direct3D 12 on Windows.
 
 mod primitives;
+mod scope;
 mod selection;
 mod startup;
 mod static_scene;
@@ -12,6 +13,7 @@ use std::{sync::mpsc, time::Duration};
 
 use oxreact_paint::display_items::Frame;
 use primitives::Primitives;
+pub use scope::{OutOfMemory, is_out_of_memory};
 pub use selection::{
     AdapterCapabilities, AdapterSource, AdapterSummary, AdapterTier, BackendAttempt, BackendKind,
     BackendOverride, CandidateSpec, EnumeratedAdapters, FailureStage, GpuSelectionConfig,
@@ -318,12 +320,17 @@ fn readback_region(
     if buffer_size > device.limits().max_buffer_size {
         return Err("readback exceeds the GPU staging buffer limit".into());
     }
-    let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("oxreact readback"),
-        size: buffer_size,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
+    let (staging, failure) = scope::scoped(device, || {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("oxreact readback"),
+            size: buffer_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
     });
+    if let Some(failure) = failure {
+        return Err(failure.into_error());
+    }
 
     let mut encoder = device.create_command_encoder(&Default::default());
     encoder.copy_texture_to_buffer(

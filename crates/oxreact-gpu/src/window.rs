@@ -697,10 +697,21 @@ impl StaticWindowRenderer {
         &mut self.renderer
     }
 
+    /// Encode `frame`. A frame the device has no memory for leaves the
+    /// previous scene on screen, so the window and the process stay up; the
+    /// next frame tries again.
     pub fn render(&mut self, frame: &CommittedFrame) -> Result<(), Error> {
-        let scene = self.renderer.render_cached(frame)?;
-        self.scene = Some(self.presenter.view(&scene));
-        Ok(())
+        match self.renderer.render_cached(frame) {
+            Ok(scene) => {
+                self.scene = Some(self.presenter.view(&scene));
+                Ok(())
+            }
+            Err(error) if self.scene.is_some() && crate::is_out_of_memory(error.as_ref()) => {
+                eprintln!("oxreact-gpu: kept the previous frame on screen: {error}");
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub fn present(

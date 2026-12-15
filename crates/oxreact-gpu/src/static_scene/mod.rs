@@ -33,8 +33,9 @@ use self::{
 };
 use crate::{
     AdapterPreference, BackendKind, Error, FailureStage, GpuSelectionConfig, GraphicsError,
-    SCENE_FORMAT, connect, extent, readback_region, readback_rgba, select_headless_renderer,
-    validate_extent,
+    SCENE_FORMAT, connect, extent, readback_region, readback_rgba,
+    scope::{self, Next},
+    select_headless_renderer, validate_extent,
 };
 
 /// GPU renderer for a committed static document and its ordered resources.
@@ -296,7 +297,7 @@ impl StaticRenderer {
     /// Read a canvas at an already applied resource prefix. A rectangle may
     /// extend outside the bitmap, where its pixels are transparent black.
     pub fn read_canvas(
-        &self,
+        &mut self,
         id: NodeId,
         prefix: ResourceSeq,
         region: Option<([i32; 2], [u32; 2])>,
@@ -305,13 +306,25 @@ impl StaticRenderer {
     }
 
     pub fn read_document_canvas(
-        &self,
+        &mut self,
         document: oxreact_types::DocumentId,
         id: NodeId,
         prefix: ResourceSeq,
         region: Option<([i32; 2], [u32; 2])>,
     ) -> Result<CanvasPixels, Error> {
         self.resources.verify_prefix(prefix)?;
+        if !self.resources.ensure_canvas(
+            &self.device,
+            &self.queue,
+            &mut self.canvas,
+            (document, id),
+            prefix,
+        ) {
+            return Err(Box::new(crate::OutOfMemory(format!(
+                "canvas {} has no GPU bitmap to read",
+                id.raw()
+            ))));
+        }
         let bitmap = self.resources.canvas_bitmap(document, id, prefix);
         let bounds = bitmap.map_or([0, 0], |bitmap| [bitmap.width(), bitmap.height()]);
         let (origin, size) = region.unwrap_or(([0, 0], bounds));
@@ -645,9 +658,49 @@ impl StaticRenderer {
         self.tile_stats
     }
 
+    /// Canvas failures since the last call, for the page console.
+    pub fn take_warnings(&mut self) -> Vec<String> {
+        self.resources.take_warnings()
+    }
+
     /// Update the retained 512-pixel tiles and the assembled scene. Effects that
     /// sample across tile edges use the full scene pass.
+    ///
+    /// A frame that runs the device out of memory is drawn once more after
+    /// the renderer gives back what it can rebuild. If that fails too, the
+    /// error is an [`crate::OutOfMemory`] and the device stays usable.
     pub fn render_cached(&mut self, frame: &CommittedFrame) -> Result<wgpu::Texture, Error> {
+        let device = self.device.clone();
+        for retried in [false, true] {
+            let (result, failure) = scope::scoped(&device, || self.render_cached_once(frame));
+            match Next::after(failure, retried) {
+                Next::Done => return result,
+                Next::Retry(message) => {
+                    eprintln!("oxreact-gpu: frame ran the GPU out of memory, retrying: {message}");
+                    self.relieve_memory();
+                }
+                Next::GiveUp(message) => {
+                    // The retry may have cached tiles it never filled.
+                    self.relieve_memory();
+                    return Err(Box::new(crate::OutOfMemory(message)));
+                }
+                Next::Fail(failure) => return Err(failure.into_error()),
+            }
+        }
+        Err("a frame retry ended without a result".into())
+    }
+
+    /// Drop what the next frame can rebuild: the tile cache, the drag image
+    /// and Vello's buffers.
+    fn relieve_memory(&mut self) {
+        self.tiles = None;
+        self.tile_stats = TileStats::default();
+        self.drag_cache = None;
+        self.resources
+            .relieve(&self.device, &self.queue, &mut self.canvas, None);
+    }
+
+    fn render_cached_once(&mut self, frame: &CommittedFrame) -> Result<wgpu::Texture, Error> {
         let viewport = frame.viewport;
         self.validate_frame(frame)?;
         let [width, height] = viewport.device.map(u64::from);

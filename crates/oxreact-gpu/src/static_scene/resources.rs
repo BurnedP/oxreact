@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+mod residency;
+
 use std::{collections::HashMap, sync::mpsc};
 
 use guillotiere::{AllocId, AtlasAllocator, size2};
@@ -12,8 +14,12 @@ use oxreact_types::{
 };
 use wgpu::util::StagingBelt;
 
+use self::residency::{CanvasKey, Offloaded};
 use super::effects::Effects;
-use crate::{Error, extent};
+use crate::{
+    Error, extent,
+    scope::{self, Failure, Next},
+};
 
 #[derive(Clone, Debug)]
 pub(super) struct Placement {
@@ -38,6 +44,9 @@ pub(super) struct Resource {
     pub coverage: bool,
     born: ResourceSeq,
     freed: Option<ResourceSeq>,
+    /// A canvas version whose bitmap is not on the GPU. `levels` is empty
+    /// while it is set, and the next use puts the bitmap back.
+    offloaded: Option<Offloaded>,
 }
 
 impl Resource {
@@ -65,6 +74,8 @@ pub(super) struct Resources {
     canvas_states: HashMap<(DocumentId, NodeId), oxreact_canvas::Context>,
     pages: Vec<Option<Page>>,
     belt: StagingBelt,
+    /// Canvas failures for the page's console, oldest first.
+    warnings: Vec<String>,
 }
 
 /// One atlas page as the atlas overlay shows it.
@@ -106,6 +117,7 @@ impl Resources {
             canvas_states: HashMap::new(),
             pages: Vec::new(),
             belt: StagingBelt::new(device.clone(), BELT_CHUNK),
+            warnings: Vec::new(),
         }
     }
 
@@ -324,7 +336,7 @@ impl Resources {
                 return Ok(());
             }
             ResourceUpdate::ResizeCanvas { id, size } => {
-                self.resize_canvas(device, canvas, document, id, size, seq);
+                self.resize_canvas(device, canvas, document, id, size, seq)?;
                 self.watermark = seq;
                 return Ok(());
             }
@@ -376,6 +388,7 @@ impl Resources {
                 coverage,
                 born: seq,
                 freed: None,
+                offloaded: None,
             },
         );
         self.watermark = seq;
@@ -390,13 +403,30 @@ impl Resources {
         id: NodeId,
         size: [u32; 2],
         seq: ResourceSeq,
-    ) {
+    ) -> Result<(), Error> {
         self.canvas_states
             .insert((document, id), oxreact_canvas::Context::default());
-        let target = crate::validate_extent(device, size)
-            .is_ok()
-            .then(|| texture(device, size, crate::SCENE_FORMAT));
-        self.add_canvas_version(canvas, document, id, seq, target);
+        if crate::validate_extent(device, size).is_err() {
+            self.add_canvas_version(canvas, document, id, seq, None);
+            return Ok(());
+        }
+        match scope::scoped(device, || texture(device, size, crate::SCENE_FORMAT)) {
+            (target, None) => self.add_canvas_version(canvas, document, id, seq, Some(target)),
+            // A new bitmap is transparent, so a blank version loses nothing:
+            // the first draw allocates it again.
+            (_, Some(Failure::OutOfMemory(message))) => {
+                self.add_canvas_version(canvas, document, id, seq, None);
+                self.mark_blank((document, id), size);
+                self.warn(format!(
+                    "canvas {} ({}x{}) has no GPU bitmap yet: GPU out of memory: {message}",
+                    id.raw(),
+                    size[0],
+                    size[1]
+                ));
+            }
+            (_, Some(failure)) => return Err(failure.into_error()),
+        }
+        Ok(())
     }
 
     fn add_canvas_version(
@@ -427,6 +457,7 @@ impl Resources {
             coverage: false,
             born: seq,
             freed: None,
+            offloaded: None,
         });
     }
 
@@ -440,6 +471,55 @@ impl Resources {
         stream: &[u8],
     ) -> Result<(), Error> {
         let (document, id, seq) = owner;
+        let key = (document, id);
+        self.prepare_submit(device, queue, canvas, key, stream)?;
+        let before = self.canvas_states.get(&key).cloned().unwrap_or_default();
+        let mut retried = false;
+        loop {
+            let (result, failure) = self.try_submit(device, queue, effects, canvas, key, stream);
+            let message = match Next::after(failure, retried) {
+                Next::Done => {
+                    if let Some(texture) = result? {
+                        self.add_canvas_version(canvas, document, id, seq, Some(texture));
+                    }
+                    return Ok(());
+                }
+                Next::Fail(failure) => return Err(failure.into_error()),
+                Next::Retry(_) => {
+                    // The playback ran to the end against resources that do
+                    // not exist: drop its bitmap and the context it advanced.
+                    self.canvas_states.insert(key, before.clone());
+                    self.relieve(device, queue, canvas, Some(key));
+                    retried = true;
+                    continue;
+                }
+                Next::GiveUp(message) => message,
+            };
+            self.canvas_states.insert(key, before);
+            canvas.release_vello();
+            let size = self.current_size(key);
+            self.add_canvas_version(canvas, document, id, seq, None);
+            if let Some(size) = size {
+                self.mark_blank(key, size);
+            }
+            self.warn(format!(
+                "canvas {} left blank: drawing it ran the GPU out of memory: {message}",
+                id.raw()
+            ));
+            return Ok(());
+        }
+    }
+
+    /// One playback of `stream` onto the canvas inside an error scope.
+    fn try_submit(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        effects: &Effects,
+        canvas: &mut oxreact_canvas::Renderer,
+        (document, id): CanvasKey,
+        stream: &[u8],
+    ) -> (Result<Option<wgpu::Texture>, Error>, Option<Failure>) {
         let inputs = CanvasInputs {
             document,
             entries: &self.entries,
@@ -451,15 +531,13 @@ impl Resources {
             effects,
         };
         let Some(bitmap) = inputs.canvas(id) else {
-            return Ok(());
+            return (Ok(None), None);
         };
+        let bitmap = bitmap.texture.clone();
         let state = self.canvas_states.entry((document, id)).or_default();
-        if let Some(texture) =
-            canvas.submit(document, id, state, &bitmap.texture, stream, &inputs)?
-        {
-            self.add_canvas_version(canvas, document, id, seq, Some(texture));
-        }
-        Ok(())
+        scope::scoped(device, || {
+            canvas.submit(document, id, state, &bitmap, stream, &inputs)
+        })
     }
 
     fn upload(
