@@ -260,14 +260,14 @@ impl Renderer {
 }
 
 /// Sets the device memory block size, in MiB, that wgpu sub-allocates
-/// textures and buffers from (4 to 256).
+/// textures and buffers from (4 to 256), or `auto` for wgpu's own sizing.
 pub const MEMBLOCK_ENV: &str = "OXREACT_GPU_MEMBLOCK_MB";
 
-/// The device every renderer asks for. The memory hint makes wgpu reserve
-/// device memory in blocks of 8 to 64 MiB and host memory in blocks of 4 to
-/// 32 MiB instead of 128 to 256 MiB and 64 to 128 MiB, so a renderer that
-/// holds a few tens of MiB does not pin several hundred. Metal and OpenGL ES
-/// ignore the hint.
+/// Device memory blocks are 4 MiB unless [`MEMBLOCK_ENV`] says otherwise.
+const DEFAULT_MEMBLOCK_MIB: u64 = 4;
+
+/// The device every renderer asks for, with the memory hint from
+/// [`memory_hints`]. Metal and OpenGL ES ignore the hint.
 fn device_descriptor() -> wgpu::DeviceDescriptor<'static> {
     wgpu::DeviceDescriptor {
         memory_hints: memory_hints(std::env::var(MEMBLOCK_ENV).ok().as_deref()),
@@ -275,23 +275,31 @@ fn device_descriptor() -> wgpu::DeviceDescriptor<'static> {
     }
 }
 
-/// The memory hint for [`MEMBLOCK_ENV`]. A block stays reserved while any
-/// allocation in it lives, so a page that churns many small textures (one
-/// per Excalidraw element and zoom level) leaves a few live ones in each of
-/// many 64 MiB blocks. Smaller fixed blocks pin less: zooming a 663-element
-/// drawing out and back held 2.5 GiB with the default and 0.8 GiB with
-/// 4 MiB blocks on an RTX 3070. Larger allocations get their own blocks.
+/// Fixed device memory blocks of [`DEFAULT_MEMBLOCK_MIB`], or what
+/// [`MEMBLOCK_ENV`] asks for. A block stays reserved while any allocation
+/// in it lives, and wgpu's MemoryUsage hint grows blocks to 64 MiB, so a
+/// page that churns many small textures (one per Excalidraw element and zoom
+/// level) leaves a few live ones in each of many large blocks. On an RTX
+/// 3070, zooming a 5,000-element drawing out to fit reserved 3.4 GiB with
+/// MemoryUsage and 2.0 GiB with 4 MiB blocks, for the same 230 to 800 MiB
+/// allocated. Allocations larger than a block get their own.
 fn memory_hints(value: Option<&str>) -> wgpu::MemoryHints {
-    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
-        return wgpu::MemoryHints::MemoryUsage;
+    let fixed = |mib: u64| wgpu::MemoryHints::Manual {
+        suballocated_device_memory_block_size: mib << 20..mib << 20,
     };
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return fixed(DEFAULT_MEMBLOCK_MIB);
+    };
+    if value == "auto" {
+        return wgpu::MemoryHints::MemoryUsage;
+    }
     match value.parse::<u64>() {
-        Ok(mib @ 4..=256) => wgpu::MemoryHints::Manual {
-            suballocated_device_memory_block_size: mib << 20..mib << 20,
-        },
+        Ok(mib @ 4..=256) => fixed(mib),
         _ => {
-            eprintln!("oxreact-gpu: ignoring {MEMBLOCK_ENV}={value:?}: expected 4 to 256 MiB");
-            wgpu::MemoryHints::MemoryUsage
+            eprintln!(
+                "oxreact-gpu: ignoring {MEMBLOCK_ENV}={value:?}: expected 4 to 256 MiB or auto"
+            );
+            fixed(DEFAULT_MEMBLOCK_MIB)
         }
     }
 }
@@ -408,37 +416,29 @@ fn extent(width: u32, height: u32) -> wgpu::Extent3d {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_memory_block_size_comes_from_the_environment() {
+    fn memory_blocks_are_4_mib_unless_the_environment_says_otherwise() {
         use wgpu::MemoryHints;
-        for unset in [None, Some(""), Some("  ")] {
-            assert!(matches!(
-                super::memory_hints(unset),
-                MemoryHints::MemoryUsage
-            ));
-        }
-        for (value, mib) in [("4", 4u64), (" 16\n", 16), ("256", 256)] {
-            let MemoryHints::Manual {
+        let block = |value| match super::memory_hints(value) {
+            MemoryHints::Manual {
                 suballocated_device_memory_block_size: size,
-            } = super::memory_hints(Some(value))
-            else {
-                panic!("{value:?} should set the block size");
-            };
-            assert_eq!(size, mib << 20..mib << 20);
+            } => {
+                assert_eq!(size.start, size.end);
+                Some(size.start >> 20)
+            }
+            _ => None,
+        };
+        for unset in [None, Some(""), Some("  ")] {
+            assert_eq!(block(unset), Some(4));
         }
-        for bad in ["3", "257", "0", "-4", "8.5", "big"] {
-            assert!(
-                matches!(super::memory_hints(Some(bad)), MemoryHints::MemoryUsage),
-                "{bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn devices_ask_for_small_memory_blocks() {
+        assert_eq!(block(Some(" 16\n")), Some(16));
+        assert_eq!(block(Some("256")), Some(256));
         assert!(matches!(
-            super::device_descriptor().memory_hints,
-            wgpu::MemoryHints::MemoryUsage
+            super::memory_hints(Some("auto")),
+            MemoryHints::MemoryUsage
         ));
+        for bad in ["3", "257", "0", "-4", "8.5", "big"] {
+            assert_eq!(block(Some(bad)), Some(4), "{bad}");
+        }
     }
 
     #[test]
