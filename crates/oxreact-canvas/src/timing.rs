@@ -304,6 +304,7 @@ pub fn count(count: Count, amount: u64) {
 }
 
 /// Times a stage from its creation until it is dropped.
+#[derive(Debug)]
 #[must_use = "a span times until it is dropped"]
 pub struct Span {
     stage: Stage,
@@ -328,6 +329,7 @@ impl Drop for Span {
 }
 
 /// Times one canvas replay; ends the canvas record when dropped.
+#[derive(Debug)]
 #[must_use = "a canvas span records until it is dropped"]
 pub struct CanvasSpan {
     active: bool,
