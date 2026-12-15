@@ -183,6 +183,9 @@ pub enum DocumentTask {
     },
     /// Native title for the synthetic accessibility window.
     WindowTitle(String),
+    /// A renderer failure the page should see in its console, such as a
+    /// canvas left blank because the GPU ran out of memory.
+    RenderWarning(String),
     /// The window gained or lost focus, or was hidden (occluded, minimised)
     /// or shown.
     WindowState {
@@ -742,6 +745,7 @@ impl<'engine> DocumentRunner<'engine> {
                         self.fullscreen_changed(fullscreen)?
                     }
                     DocumentTask::WindowTitle(title) => self.set_accessibility_title(title),
+                    DocumentTask::RenderWarning(message) => self.render_warning(&message)?,
                     DocumentTask::WindowState { focused, visible } => {
                         self.window_state(focused, visible)?
                     }
@@ -967,6 +971,31 @@ impl<'engine> DocumentRunner<'engine> {
 
     /// Apply the window's focus and visibility (window focus/blur and
     /// visibilitychange events).
+    /// Report a renderer failure through the page's `console.error`, where
+    /// an attached inspector and the stderr mirror see it.
+    pub fn render_warning(&mut self, message: &str) -> Result<(), DocumentError> {
+        self.enter(|scope, _realm| {
+            let global = scope.get_current_context().global(scope);
+            let Some(console) =
+                get(scope, global, "console").and_then(|value| value.to_object(scope))
+            else {
+                return Ok(());
+            };
+            let Some(error) = get(scope, console, "error")
+                .and_then(|value| Local::<Function>::try_from(value).ok())
+            else {
+                return Ok(());
+            };
+            let Some(text) = v8::String::new(scope, &format!("oxreact: {message}")) else {
+                return Ok(());
+            };
+            v8::tc_scope!(let scope, scope);
+            // A console the page replaced may throw; the warning is advisory.
+            let _ = error.call(scope, console.into(), &[text.into()]);
+            Ok(())
+        })
+    }
+
     pub fn window_state(&mut self, focused: bool, visible: bool) -> Result<(), DocumentError> {
         if !focused {
             self.dismiss_menu()?;
