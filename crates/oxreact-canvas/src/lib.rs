@@ -458,6 +458,34 @@ impl SceneBatch {
     }
 }
 
+impl SceneBatch {
+    /// Before an opaque fill of `rect` that replaces every pixel in
+    /// `bounds`, drop the scene so far and the previous bitmap: the fill
+    /// alone gives the same pixels. Without this, a page that paints an
+    /// opaque background instead of clearing (Excalidraw's static canvas)
+    /// registers the previous bitmap in Vello's image atlas every frame.
+    fn replace_if_covered(&mut self, state: &State, rect: Rect, bounds: Rect) -> bool {
+        let replaces = fill_replaces_bounds(state, rect, bounds);
+        if replaces {
+            self.scene.reset();
+            self.pending = true;
+        }
+        replaces
+    }
+}
+
+/// True when filling `rect` under `state` writes the same opaque colour to
+/// every pixel in `bounds`. Source-over with an opaque colour at full alpha
+/// and no filter or clip ignores the destination, and an axis-aligned
+/// rectangle that covers the bitmap has full coverage at every pixel.
+fn fill_replaces_bounds(state: &State, rect: Rect, bounds: Rect) -> bool {
+    state.compose == Compose::SrcOver
+        && state.filters.is_empty()
+        && state.alpha == 1.0
+        && matches!(&state.fill, Brush::Solid(color) if color.components[3] == 1.0)
+        && clear_covers_bounds(state, rect, bounds)
+}
+
 /// True when clearing `rect` under `state` erases every pixel in `bounds`,
 /// allowing the scene to reset without loading the previous bitmap.
 ///
@@ -581,6 +609,10 @@ impl<I: Inputs> Playback<'_, I> {
                         path.line_to((rect.x1, rect.y1));
                         self.shape(state, draw, Fill::NonZero, &path)?;
                     } else {
+                        if draw == Draw::Fill {
+                            let bounds = self.bounds();
+                            self.batch.replace_if_covered(state, rect, bounds);
+                        }
                         self.shape(state, draw, Fill::NonZero, &rect)?;
                     }
                 }
@@ -910,6 +942,7 @@ fn image_brush(image: &ImageData, quality: ImageQuality, alpha: f32) -> ImageBru
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vello::peniko::Gradient;
 
     #[test]
     fn vello_runs_its_pre_fine_stages_on_the_cpu_only_on_warp() {
@@ -1139,6 +1172,95 @@ mod tests {
                 "matrix={:?} rect={rect:?}",
                 state.matrix
             );
+        }
+    }
+
+    #[test]
+    fn an_opaque_fill_over_the_whole_bitmap_replaces_the_scene() {
+        let bounds = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let opaque = State {
+            matrix: Affine::scale(2.0),
+            fill: Color::from_rgba8(18, 18, 18, 255).into(),
+            ..State::default()
+        };
+        let full = Rect::new(0.0, 0.0, 100.0, 50.0);
+        let mut batch = SceneBatch::default();
+        let mut registered = 0usize;
+        batch.begin(|| {
+            registered += 1;
+            dummy_bitmap(200, 100)
+        });
+        assert!(batch.replace_if_covered(&opaque, full, bounds));
+        assert!(batch.pending);
+        assert!(batch.scene.encoding().is_empty());
+        assert!(batch.scene.encoding().resources.patches.is_empty());
+        // The fill that follows does not load the previous bitmap again.
+        batch.begin(|| {
+            registered += 1;
+            dummy_bitmap(200, 100)
+        });
+        assert_eq!(registered, 1);
+
+        let clip = Arc::new(Rect::new(0.0, 0.0, 100.0, 100.0).to_path(0.1));
+        let keeps = [
+            (
+                State {
+                    fill: Color::from_rgba8(18, 18, 18, 254).into(),
+                    ..opaque.clone()
+                },
+                full,
+            ),
+            (
+                State {
+                    alpha: 0.5,
+                    ..opaque.clone()
+                },
+                full,
+            ),
+            (
+                State {
+                    compose: Compose::Xor,
+                    ..opaque.clone()
+                },
+                full,
+            ),
+            (
+                State {
+                    filters: Arc::from([Filter::Invert(1.0)]),
+                    ..opaque.clone()
+                },
+                full,
+            ),
+            (
+                State {
+                    clips: vec![(clip, Fill::NonZero)],
+                    ..opaque.clone()
+                },
+                full,
+            ),
+            (
+                State {
+                    fill: Gradient::new_linear((0.0, 0.0), (1.0, 0.0)).into(),
+                    ..opaque.clone()
+                },
+                full,
+            ),
+            (opaque.clone(), Rect::new(0.0, 0.0, 99.5, 50.0)),
+            (
+                State {
+                    matrix: Affine::rotate(0.1) * Affine::scale(2.0),
+                    ..opaque.clone()
+                },
+                Rect::new(-500.0, -500.0, 500.0, 500.0),
+            ),
+        ];
+        for (state, rect) in keeps {
+            let mut batch = SceneBatch::default();
+            assert!(
+                !batch.replace_if_covered(&state, rect, bounds),
+                "{state:?} {rect:?}"
+            );
+            assert!(!batch.pending);
         }
     }
 
