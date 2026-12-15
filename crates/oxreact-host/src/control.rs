@@ -511,8 +511,20 @@ pub(crate) fn memory_sample(
             allocations_by_label(r.allocations.iter().map(|a| (a.name.as_str(), a.size)))
         }),
         "unavailableReason": report.is_none().then_some("allocator report unavailable on this backend"),
+        "canvas": canvas_memory(renderer.canvas_memory()),
     });
     let _ = reply.send(Reply::Memory { gpu, heap });
+}
+
+fn canvas_memory(stats: oxreact_gpu::CanvasMemoryStats) -> Value {
+    json!({
+        "residentBytes": stats.resident_bytes,
+        "processBytes": stats.process_bytes,
+        "budgetBytes": stats.budget_bytes,
+        "evicted": stats.evicted,
+        "hostBytes": stats.host_bytes,
+        "blank": stats.blank,
+    })
 }
 
 pub(crate) fn dom_task(

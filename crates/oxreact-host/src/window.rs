@@ -2364,6 +2364,15 @@ fn run_render(
         if let Some(sample) = &mut trace {
             sample.deadline_wake = deadline_wake;
         }
+        // Canvas failures from the last drain and render reach the page's
+        // console; the renderer already printed them to stderr.
+        for warning in gpu
+            .as_mut()
+            .unwrap()
+            .with_scene(oxreact_gpu::StaticRenderer::take_warnings)
+        {
+            let _ = channel.sender().send(DocumentTask::RenderWarning(warning));
+        }
         let adopt_result = {
             let _startup = (!presented)
                 .then(|| oxreact_gpu::StartupSpan::new("first-resource-drain-and-latch"));
