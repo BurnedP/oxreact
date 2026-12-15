@@ -325,6 +325,7 @@ Lists and validates what is in an `.oxpak`, a packed app or a `document.bin`.
 | `CARGO_NET_OFFLINE=true` | `oxreact`, Cargo | Use a verified cached source or local source input and resolve Cargo dependencies offline. See [offline builds](native-modules.md#source-cache-and-offline-builds) |
 | `OXREACT_VITE_PLUGIN` | `oxreact dev` | An `@oxreact/vite-plugin` directory (or its `dev-main.js`) to use instead of the one in `node_modules` |
 | `OXREACT_CONSOLE=1` | the runtime | Print `console` output to stderr in a built app (it is always on in `oxreact dev`) |
+| `OXREACT_CANVAS_GPU_BUDGET_MB` | the runtime | GPU memory for canvas bitmaps across all windows, in MiB (default 1024 on a discrete GPU, 512 on an integrated one, 256 otherwise). Above it, canvases no recent frame used move to host memory and come back on next use |
 | `OXREACT_GPU_ADAPTER` | the runtime | Adapter preference: `auto` (default), `hardware`, or `software`. Overridden by `--gpu-adapter` |
 | `OXREACT_GPU_BACKEND` | the runtime | Force a graphics backend (`auto`, `vulkan`, `dx12`, `metal`, `gles`, or `none`). Takes precedence over `WGPU_BACKEND` |
 | `WGPU_BACKEND` | the runtime | Fallback backend override (`vulkan`, `dx12`, `metal`, `gles`, `gl`) when `OXREACT_GPU_BACKEND` is unset |
