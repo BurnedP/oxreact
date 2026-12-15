@@ -2341,7 +2341,11 @@ fn run_render(
         }
         let Some(tick) = pending else { continue };
         let ready = if presented {
-            Instant::now() >= tick.commit_deadline
+            // Latch as soon as the document has committed this tick's
+            // frame. Waiting for the deadline (present time minus the last
+            // encode time) left no room for present and the compositor:
+            // most frames missed their vsync and showed one later, 30 Hz.
+            Instant::now() >= tick.commit_deadline || (committed && channel.answered(tick))
         } else {
             committed || retry_start.is_some_and(|at| Instant::now() >= at)
         };

@@ -12,17 +12,6 @@ use std::sync::{
 
 pub(crate) const DEFAULT_REFRESH: Duration = Duration::from_nanos(16_666_667);
 
-/// Experiment, not a setting: a fixed commit lead in milliseconds, in place
-/// of the measured encode time clamped to half an interval. A lead longer
-/// than the document needs to commit makes the render thread take the
-/// previous tick's frame, one frame behind.
-pub(crate) const COMMIT_LEAD_ENV: &str = "OXREACT_COMMIT_LEAD_MS";
-
-fn commit_lead(value: Option<&str>) -> Option<Duration> {
-    let ms = value?.trim().parse::<f64>().ok()?;
-    (ms.is_finite() && ms > 0.0 && ms < 1000.0).then(|| Duration::from_secs_f64(ms / 1000.0))
-}
-
 pub(crate) struct FrameClock {
     /// Redraws wait for the clock's next present time instead of the
     /// compositor's frame callback (X11, macOS and Windows).
@@ -41,8 +30,6 @@ pub(crate) struct FrameClock {
     /// will pace the next one.
     unpresented: bool,
     sequence: u64,
-    /// [`COMMIT_LEAD_ENV`].
-    lead: Option<Duration>,
 }
 
 impl FrameClock {
@@ -59,7 +46,6 @@ impl FrameClock {
             minimum_interval: None,
             unpresented: false,
             sequence: 0,
-            lead: commit_lead(std::env::var(COMMIT_LEAD_ENV).ok().as_deref()),
         }
     }
 
@@ -116,10 +102,7 @@ impl FrameClock {
             }
         }
         self.last_target = Some(present_at);
-        let lead = match self.lead {
-            Some(lead) => lead.clamp(interval / 8, interval * 15 / 16),
-            None => self.encode.clamp(interval / 8, interval / 2),
-        };
+        let lead = self.encode.clamp(interval / 8, interval / 2);
         FrameTick {
             sequence: self.sequence,
             vsync,
@@ -242,6 +225,14 @@ impl TickChannel {
         self.send_ready()
     }
 
+    /// Whether the document has committed its frame for `tick` and has no
+    /// later tick in hand: nothing newer can arrive for this tick, so the
+    /// renderer can latch it now instead of waiting for the commit
+    /// deadline.
+    pub fn answered(&self, tick: FrameTick) -> bool {
+        !self.busy && self.sent == tick.sequence
+    }
+
     pub fn discard_pending(&mut self) {
         self.latest = None;
     }
@@ -277,28 +268,6 @@ mod tests {
             scale: 1.0,
             epoch,
         }
-    }
-
-    #[test]
-    fn a_fixed_commit_lead_replaces_the_encode_estimate() {
-        assert_eq!(commit_lead(None), None);
-        assert_eq!(commit_lead(Some("x")), None);
-        assert_eq!(commit_lead(Some("0")), None);
-        assert_eq!(commit_lead(Some(" 15 ")), Some(Duration::from_millis(15)));
-        let mut clock = FrameClock::new(true);
-        clock.lead = Some(Duration::from_millis(15));
-        let vsync = Instant::now();
-        let tick = clock.tick(vsync, viewport(1));
-        assert_eq!(
-            tick.present_at - tick.commit_deadline,
-            Duration::from_millis(15)
-        );
-        clock.lead = Some(Duration::from_millis(40));
-        let tick = clock.tick(vsync + DEFAULT_REFRESH, viewport(1));
-        assert_eq!(
-            tick.present_at - tick.commit_deadline,
-            DEFAULT_REFRESH * 15 / 16
-        );
     }
 
     #[test]
@@ -457,6 +426,24 @@ mod tests {
             clock.tick(after_idle, viewport(1)).present_at,
             after_idle + DEFAULT_REFRESH
         );
+    }
+
+    #[test]
+    fn a_tick_is_answered_once_the_document_committed_it_and_holds_no_newer_one() {
+        let now = Instant::now();
+        let mut clock = FrameClock::new(false);
+        let (send, _receive) = mpsc::channel();
+        let mut channel = TickChannel::new(send, FrameWake::default());
+        let first = clock.tick(now, viewport(1));
+        assert!(channel.offer(first));
+        assert!(!channel.answered(first), "the document is still on it");
+        let second = clock.tick(now + DEFAULT_REFRESH, viewport(1));
+        assert!(channel.offer(second));
+        assert!(channel.committed());
+        assert!(!channel.answered(first), "a newer tick replaced it");
+        assert!(!channel.answered(second), "sent, not committed yet");
+        assert!(channel.committed());
+        assert!(channel.answered(second));
     }
 
     #[test]
