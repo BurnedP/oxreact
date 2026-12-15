@@ -25,6 +25,13 @@ use wire::{Command, Draw, Run};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
+/// The canvases `stream` draws from with `drawImage`, sorted and without
+/// repeats. It checks only the record framing; [`Renderer::submit`] still
+/// validates the whole stream.
+pub fn canvas_sources(stream: &[u8]) -> Result<Vec<NodeId>, Error> {
+    Ok(wire::canvas_sources(stream)?)
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Source {
     Canvas(NodeId),

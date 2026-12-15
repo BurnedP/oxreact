@@ -130,6 +130,30 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Vec<Command<'_>>> {
     Ok(commands)
 }
 
+/// The canvases a stream draws from, sorted and without repeats. Reads only
+/// record framing and image headers, so a caller can make those canvases
+/// resident before [`decode`] validates the whole stream.
+pub(crate) fn canvas_sources(bytes: &[u8]) -> Result<Vec<NodeId>> {
+    let mut reader = Reader(bytes);
+    if reader.take(4)? != b"JCV1" || reader.word()? as usize != bytes.len() {
+        return Err("invalid JCV1 header");
+    }
+    let count = reader.count(8)?;
+    let mut sources = Vec::new();
+    for _ in 0..count {
+        let (op, mut payload) = reader.record()?;
+        if op == IMAGE_OPCODE && payload.enum_value(&[false, true])? {
+            sources.push(NodeId::from_raw(payload.word()?));
+        }
+    }
+    reader.end()?;
+    sources.sort_unstable();
+    sources.dedup();
+    Ok(sources)
+}
+
+const IMAGE_OPCODE: u8 = 23;
+
 #[derive(Debug)]
 struct Reader<'a>(&'a [u8]);
 
@@ -448,7 +472,7 @@ impl<'a> Reader<'a> {
                 Command::Sampling(alpha as f32, compose, quality)
             }
             22 => Command::Stroke(self.stroke()?),
-            23 => {
+            IMAGE_OPCODE => {
                 let canvas = self.enum_value(&[false, true])?;
                 let id = self.word()?;
                 let source = if canvas {
@@ -572,5 +596,63 @@ mod tests {
         assert!(
             matches!(decode(&stream(28, &[0; 4])).unwrap()[..], [Command::Filters(ref ops)] if ops.is_empty())
         );
+    }
+
+    fn image(canvas: bool, id: u32) -> Vec<u8> {
+        let mut payload = u32::from(canvas).to_le_bytes().to_vec();
+        payload.extend(id.to_le_bytes());
+        payload.extend(
+            [0.0f64, 0.0, 4.0, 4.0, 0.0, 0.0, 4.0, 4.0]
+                .map(f64::to_le_bytes)
+                .concat(),
+        );
+        payload
+    }
+
+    fn records(records: &[(u8, Vec<u8>)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (opcode, payload) in records {
+            body.extend([*opcode, 0, 0, 0]);
+            body.extend((payload.len() as u32).to_le_bytes());
+            body.extend(payload);
+            body.resize(body.len().next_multiple_of(8), 0);
+        }
+        let mut bytes = b"JCV1".to_vec();
+        bytes.extend(((12 + body.len()) as u32).to_le_bytes());
+        bytes.extend((records.len() as u32).to_le_bytes());
+        bytes.extend(body);
+        bytes
+    }
+
+    #[test]
+    fn canvas_sources_lists_each_sampled_canvas_once() {
+        let bytes = records(&[
+            (1, Vec::new()),
+            (IMAGE_OPCODE, image(true, 9)),
+            (IMAGE_OPCODE, image(false, 4)),
+            (IMAGE_OPCODE, image(true, 3)),
+            (2, Vec::new()),
+            (IMAGE_OPCODE, image(true, 9)),
+        ]);
+        assert_eq!(decode(&bytes).unwrap().len(), 6);
+        assert_eq!(
+            canvas_sources(&bytes).unwrap(),
+            [NodeId::from_raw(3), NodeId::from_raw(9)]
+        );
+        assert!(
+            canvas_sources(&records(&[(1, Vec::new())]))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn canvas_sources_rejects_broken_framing() {
+        let bytes = records(&[(IMAGE_OPCODE, image(true, 9))]);
+        assert!(canvas_sources(&bytes[..bytes.len() - 8]).is_err());
+        let mut wrong_kind = bytes.clone();
+        wrong_kind[20] = 2;
+        assert!(canvas_sources(&wrong_kind).is_err());
+        assert!(canvas_sources(b"JCV0").is_err());
     }
 }
