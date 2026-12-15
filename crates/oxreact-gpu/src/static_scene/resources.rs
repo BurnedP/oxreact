@@ -1217,4 +1217,60 @@ mod tests {
         assert_eq!(gpu.read_canvas(c, copied, None).unwrap().rgba, before);
         assert_eq!(gpu.read_canvas(a, copied, None).unwrap().rgba, before);
     }
+
+    #[test]
+    fn a_resized_canvas_has_no_texture_until_something_draws_into_it() {
+        if std::env::var("OXREACT_GPU_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let mut gpu = pollster::block_on(StaticRenderer::headless()).unwrap();
+        let (sender, updates) = oxreact_types::render::resource_channel();
+        let size = [24, 10];
+        let [blank, painted] = [1, 2].map(|slot| NodeId::new(slot, 0).unwrap());
+        for id in [blank, painted] {
+            sender
+                .send(ResourceUpdate::ResizeCanvas { id, size })
+                .unwrap();
+        }
+        let resized = gpu.drain_resources(&updates).unwrap();
+        assert_eq!(gpu.canvas_memory().resident_bytes, 0);
+        assert!(
+            gpu.resources
+                .canvas(DocumentId::ROOT, blank, resized)
+                .unwrap()
+                .levels
+                .is_empty()
+        );
+
+        // Drawing from a blank canvas draws nothing, and drawing over a blank
+        // bitmap starts from transparent pixels.
+        sender
+            .send(ResourceUpdate::SubmitCanvas {
+                id: painted,
+                stream: draw_canvas(blank, size),
+            })
+            .unwrap();
+        let prefix = sender
+            .send(ResourceUpdate::SubmitCanvas {
+                id: painted,
+                stream: put_pattern([8, 4], 5),
+            })
+            .unwrap();
+        assert_eq!(gpu.drain_resources(&updates).unwrap(), prefix);
+        let pixels = gpu.read_canvas(painted, prefix, None).unwrap();
+        assert_eq!(pixels.size, size);
+        for (index, pixel) in pixels.rgba.as_chunks::<4>().0.iter().enumerate() {
+            let [x, y] = [index as u32 % size[0], index as u32 / size[0]];
+            if x < 8 && y < 4 {
+                assert_eq!(*pixel, [x as u8 ^ 5, y as u8, 5, 255], "({x}, {y})");
+            } else {
+                assert_eq!(*pixel, [0; 4], "({x}, {y})");
+            }
+        }
+
+        // A readback of a blank canvas allocates it: transparent, full size.
+        let read = gpu.read_canvas(blank, prefix, None).unwrap();
+        assert_eq!(read.size, size);
+        assert!(read.rgba.iter().all(|&byte| byte == 0));
+    }
 }
