@@ -12,6 +12,17 @@ use std::sync::{
 
 pub(crate) const DEFAULT_REFRESH: Duration = Duration::from_nanos(16_666_667);
 
+/// Experiment, not a setting: a fixed commit lead in milliseconds, in place
+/// of the measured encode time clamped to half an interval. A lead longer
+/// than the document needs to commit makes the render thread take the
+/// previous tick's frame, one frame behind.
+pub(crate) const COMMIT_LEAD_ENV: &str = "OXREACT_COMMIT_LEAD_MS";
+
+fn commit_lead(value: Option<&str>) -> Option<Duration> {
+    let ms = value?.trim().parse::<f64>().ok()?;
+    (ms.is_finite() && ms > 0.0 && ms < 1000.0).then(|| Duration::from_secs_f64(ms / 1000.0))
+}
+
 pub(crate) struct FrameClock {
     /// Redraws wait for the clock's next present time instead of the
     /// compositor's frame callback (X11, macOS and Windows).
@@ -30,6 +41,8 @@ pub(crate) struct FrameClock {
     /// will pace the next one.
     unpresented: bool,
     sequence: u64,
+    /// [`COMMIT_LEAD_ENV`].
+    lead: Option<Duration>,
 }
 
 impl FrameClock {
@@ -46,6 +59,7 @@ impl FrameClock {
             minimum_interval: None,
             unpresented: false,
             sequence: 0,
+            lead: commit_lead(std::env::var(COMMIT_LEAD_ENV).ok().as_deref()),
         }
     }
 
@@ -102,7 +116,10 @@ impl FrameClock {
             }
         }
         self.last_target = Some(present_at);
-        let lead = self.encode.clamp(interval / 8, interval / 2);
+        let lead = match self.lead {
+            Some(lead) => lead.clamp(interval / 8, interval * 15 / 16),
+            None => self.encode.clamp(interval / 8, interval / 2),
+        };
         FrameTick {
             sequence: self.sequence,
             vsync,
@@ -260,6 +277,28 @@ mod tests {
             scale: 1.0,
             epoch,
         }
+    }
+
+    #[test]
+    fn a_fixed_commit_lead_replaces_the_encode_estimate() {
+        assert_eq!(commit_lead(None), None);
+        assert_eq!(commit_lead(Some("x")), None);
+        assert_eq!(commit_lead(Some("0")), None);
+        assert_eq!(commit_lead(Some(" 15 ")), Some(Duration::from_millis(15)));
+        let mut clock = FrameClock::new(true);
+        clock.lead = Some(Duration::from_millis(15));
+        let vsync = Instant::now();
+        let tick = clock.tick(vsync, viewport(1));
+        assert_eq!(
+            tick.present_at - tick.commit_deadline,
+            Duration::from_millis(15)
+        );
+        clock.lead = Some(Duration::from_millis(40));
+        let tick = clock.tick(vsync + DEFAULT_REFRESH, viewport(1));
+        assert_eq!(
+            tick.present_at - tick.commit_deadline,
+            DEFAULT_REFRESH * 15 / 16
+        );
     }
 
     #[test]
