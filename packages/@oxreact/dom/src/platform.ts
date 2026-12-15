@@ -47,6 +47,33 @@ type Host = {
 };
 const navigatorToken = Symbol("Navigator constructor");
 
+type FatalTextDecoder = { decode(input?: Uint8Array): string };
+type TextDecoderCtor = new (label: string, options: { fatal: boolean; ignoreBOM?: boolean }) => FatalTextDecoder;
+
+const BINARY_CLIPBOARD_PREFIXES = ["image/", "audio/", "video/", "font/"] as const;
+const BINARY_CLIPBOARD_TYPES = new Set([
+  "application/octet-stream",
+  "application/pdf",
+  "application/zip",
+]);
+const TEXT_CLIPBOARD_TYPES = new Set([
+  "application/json",
+  "application/xml",
+  "application/javascript",
+]);
+
+function isBinaryClipboardType(essence: string): boolean {
+  return BINARY_CLIPBOARD_PREFIXES.some(prefix => essence.startsWith(prefix))
+    || BINARY_CLIPBOARD_TYPES.has(essence);
+}
+
+function isTextClipboardType(essence: string): boolean {
+  return essence.startsWith("text/")
+    || TEXT_CLIPBOARD_TYPES.has(essence)
+    || essence.endsWith("+json")
+    || essence.endsWith("+xml");
+}
+
 export class Navigator {
   readonly userAgent: string;
   readonly platform: string;
@@ -68,7 +95,18 @@ export class Navigator {
 export function installPlatform(global: Record<PropertyKey, unknown>, document: Document, host: Host) {
   const Blob = global.Blob as new (parts: BodyInit[], options: { type: string }) => NetworkBlob;
   const File = global.File as new (parts: BodyInit[], name: string, options: { type: string; lastModified?: number }) => DOMFile;
+  const TextDecoder = (global.TextDecoder ?? (globalThis as Record<PropertyKey, unknown>).TextDecoder) as TextDecoderCtor | undefined;
   const report = global.reportError as (error: unknown) => void;
+  let strictUtf8: FatalTextDecoder | undefined;
+  function decodeUtf8Strict(bytes: Bytes): string | null {
+    if (TextDecoder === undefined) return null;
+    strictUtf8 ??= new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    try {
+      return strictUtf8.decode(bytes);
+    } catch {
+      return null;
+    }
+  }
   const pending = new Map<number, (ok: boolean, payload: unknown) => void>();
   let next = 0;
   function request<T>(send: (id: number) => void): Promise<T> {
@@ -154,11 +192,15 @@ export function installPlatform(global: Record<PropertyKey, unknown>, document: 
     const entries = await editing!.read();
     const focused = focusedElement(document);
     if (focused === null || !focused.isConnected) return;
-    const transfer = () => pasteTransfer(entries.map(([type, bytes]) => ({
-      type,
-      value: type.startsWith("text/") ? host.utf8Decode(bytes) :
-        new File([bytes], type === "image/png" ? "image.png" : "clipboard", { type }),
-    })), host.postTask);
+    const transfer = () => pasteTransfer(entries.map(([type, bytes]) => {
+      const mime = type.toLowerCase();
+      const essence = mime.split(";", 1)[0].trim();
+      const file = () => new File([bytes], essence === "image/png" ? "image.png" : "clipboard", { type: mime });
+      if (isBinaryClipboardType(essence)) return { type: mime, value: file() };
+      if (isTextClipboardType(essence)) return { type: mime, value: host.utf8Decode(bytes) };
+      const text = decodeUtf8Strict(bytes);
+      return { type: mime, value: text ?? file() };
+    }), host.postTask);
     // In an editing host the event goes to where the selection starts.
     const control = clipboardControl(document, focused);
     const clip = control ? null : documentClip(document);
