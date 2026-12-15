@@ -1344,6 +1344,116 @@ fn canvas_readback_observes_the_requested_bitmap_version_and_pads_outside() {
     );
 }
 
+fn canvas_transform(coeffs: [f64; 6]) -> (u8, Vec<u8>) {
+    (10, coeffs.into_iter().flat_map(f64::to_le_bytes).collect())
+}
+
+fn canvas_point(point: [f64; 2]) -> Vec<u8> {
+    point.into_iter().flat_map(f64::to_le_bytes).collect()
+}
+
+fn canvas_clip_rect(rect: [f64; 4]) -> Vec<(u8, Vec<u8>)> {
+    let [x, y, w, h] = rect;
+    let clip_payload = [0u32, 0u32]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    vec![
+        (3, vec![]),
+        (4, canvas_point([x, y])),
+        (5, canvas_point([x + w, y])),
+        (5, canvas_point([x + w, y + h])),
+        (5, canvas_point([x, y + h])),
+        (8, vec![]),
+        (13, clip_payload),
+    ]
+}
+
+#[test]
+fn canvas_scaled_clear_matches_identity_and_preserves_partial_and_clipped_pixels() {
+    let Some(mut gpu) = gpu() else { return };
+    let id = NodeId::new(2, 0).unwrap();
+    let (send, messages) = oxreact_types::render::resource_channel();
+    let transparent = [0u8; 4];
+
+    let mut run_after_red_fill = |records: &[(u8, Vec<u8>)]| -> Vec<[u8; 4]> {
+        send.send(ResourceUpdate::ResizeCanvas { id, size: [8, 8] })
+            .unwrap();
+        let [def, set] = canvas_paint(RED);
+        send.send(ResourceUpdate::SubmitCanvas {
+            id,
+            stream: canvas_stream(&[def, set, (14, canvas_rect([0.0, 0.0, 8.0, 8.0]))]),
+        })
+        .unwrap();
+        let seq = send
+            .send(ResourceUpdate::SubmitCanvas {
+                id,
+                stream: canvas_stream(records),
+            })
+            .unwrap();
+        assert_eq!(gpu.drain_resources(&messages).unwrap(), seq);
+        gpu.read_canvas(id, seq, None)
+            .unwrap()
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .to_vec()
+    };
+
+    // Scaled full clear matches an identity full clear, both alone and before a draw.
+    let identity_clear = run_after_red_fill(&[(16, canvas_rect([0.0, 0.0, 8.0, 8.0]))]);
+    let scaled_clear = run_after_red_fill(&[
+        canvas_transform([2.0, 0.0, 0.0, 2.0, 0.0, 0.0]),
+        (16, canvas_rect([0.0, 0.0, 4.0, 4.0])),
+    ]);
+    assert_eq!(scaled_clear, vec![transparent; 64]);
+    assert_eq!(scaled_clear, identity_clear);
+
+    let reflected_clear = run_after_red_fill(&[
+        canvas_transform([-2.0, 0.0, 0.0, 2.0, 8.0, 0.0]),
+        (16, canvas_rect([0.0, 0.0, 4.0, 4.0])),
+    ]);
+    assert_eq!(reflected_clear, vec![transparent; 64]);
+
+    let [blue_def, blue_set] = canvas_paint(BLUE);
+    let identity_clear_then_draw = run_after_red_fill(&[
+        (16, canvas_rect([0.0, 0.0, 8.0, 8.0])),
+        canvas_transform([2.0, 0.0, 0.0, 2.0, 0.0, 0.0]),
+        blue_def.clone(),
+        blue_set.clone(),
+        (14, canvas_rect([1.0, 1.0, 2.0, 2.0])),
+    ]);
+    let scaled_clear_then_draw = run_after_red_fill(&[
+        canvas_transform([2.0, 0.0, 0.0, 2.0, 0.0, 0.0]),
+        (16, canvas_rect([0.0, 0.0, 4.0, 4.0])),
+        blue_def,
+        blue_set,
+        (14, canvas_rect([1.0, 1.0, 2.0, 2.0])),
+    ]);
+    assert_eq!(scaled_clear_then_draw, identity_clear_then_draw);
+    assert_eq!(scaled_clear_then_draw[0], transparent);
+    assert_eq!(scaled_clear_then_draw[2 * 8 + 2], BLUE);
+
+    // Scaled partial clear erases only the covered half and keeps the rest.
+    let partial_clear = run_after_red_fill(&[
+        canvas_transform([2.0, 0.0, 0.0, 2.0, 0.0, 0.0]),
+        (16, canvas_rect([0.0, 0.0, 2.0, 4.0])),
+    ]);
+    let expected_left_cleared: Vec<[u8; 4]> = (0..64)
+        .map(|i| if i % 8 < 4 { transparent } else { RED })
+        .collect();
+    assert_eq!(partial_clear, expected_left_cleared);
+
+    // Clipped full clear under scale(2) erases only inside the clip.
+    let mut clipped = vec![(1, vec![])];
+    clipped.extend(canvas_clip_rect([0.0, 0.0, 4.0, 8.0]));
+    clipped.push(canvas_transform([2.0, 0.0, 0.0, 2.0, 0.0, 0.0]));
+    clipped.push((16, canvas_rect([0.0, 0.0, 4.0, 4.0])));
+    clipped.push((2, vec![]));
+    let clipped_clear = run_after_red_fill(&clipped);
+    assert_eq!(clipped_clear, expected_left_cleared);
+}
+
 #[test]
 fn canvas_draws_ordered_sources_and_keeps_previous_prefixes() {
     let Some(mut gpu) = gpu() else { return };

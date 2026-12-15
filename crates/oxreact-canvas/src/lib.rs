@@ -274,10 +274,9 @@ impl Renderer {
             inputs,
             id,
             bitmap: bitmap.clone(),
-            scene: Scene::new(),
+            batch: SceneBatch::default(),
             overrides: Vec::new(),
             images: HashMap::new(),
-            pending: false,
             changed: false,
         };
         playback.play(commands, &mut next)?;
@@ -407,16 +406,104 @@ impl Renderer {
     }
 }
 
+#[derive(Default)]
+struct SceneBatch {
+    scene: Scene,
+    pending: bool,
+}
+
+impl SceneBatch {
+    fn begin(&mut self, register_previous: impl FnOnce() -> ImageData) {
+        if !self.pending {
+            let bitmap = register_previous();
+            self.scene.draw_image(
+                image_brush(&bitmap, ImageQuality::Low, 1.0),
+                Affine::IDENTITY,
+            );
+            self.pending = true;
+        }
+    }
+
+    fn clear(
+        &mut self,
+        state: &State,
+        rect: Rect,
+        bounds: Rect,
+        register_previous: impl FnOnce() -> ImageData,
+    ) {
+        if rect.width() == 0.0 || rect.height() == 0.0 {
+            return;
+        }
+        if clear_covers_bounds(state, rect, bounds) {
+            self.scene.reset();
+            self.pending = true;
+            return;
+        }
+        self.begin(register_previous);
+        // Erase using the rasterized rectangle's alpha, including antialiasing
+        // and the current clip. Vello's Clear operator covers its whole layer.
+        push_composite(&mut self.scene, Compose::DestOut, Affine::IDENTITY, &bounds);
+        push_clips(&mut self.scene, state);
+        self.scene
+            .fill(Fill::NonZero, state.matrix, Color::WHITE, None, &rect);
+        pop_clips(&mut self.scene, state);
+        self.scene.pop_layer();
+    }
+}
+
+/// True when clearing `rect` under `state` erases every pixel in `bounds`,
+/// allowing the scene to reset without loading the previous bitmap.
+///
+/// Only unclipped axis-aligned (scale/translate/reflection) transforms qualify;
+/// rotated, skewed, or clipped clears keep the DestOut path.
+fn clear_covers_bounds(state: &State, rect: Rect, bounds: Rect) -> bool {
+    if !state.clips.is_empty() || rect.width() == 0.0 || rect.height() == 0.0 {
+        return false;
+    }
+    let [a, b, c, d, e, f] = state.matrix.as_coeffs();
+    if b != 0.0 || c != 0.0 || a == 0.0 || d == 0.0 {
+        return false;
+    }
+    let x0 = a * rect.x0 + e;
+    let x1 = a * rect.x1 + e;
+    let y0 = d * rect.y0 + f;
+    let y1 = d * rect.y1 + f;
+    x0.is_finite()
+        && x1.is_finite()
+        && y0.is_finite()
+        && y1.is_finite()
+        && bounds.x0 < bounds.x1
+        && bounds.y0 < bounds.y1
+        && x0.min(x1) <= bounds.x0
+        && x0.max(x1) >= bounds.x1
+        && y0.min(y1) <= bounds.y0
+        && y0.max(y1) >= bounds.y1
+}
+
+fn register_override(
+    renderer: &mut Renderer,
+    overrides: &mut Vec<ImageData>,
+    texture: wgpu::Texture,
+) -> ImageData {
+    let image = renderer.register(&Image {
+        size: [texture.width(), texture.height()],
+        texture,
+        origin: [0, 0],
+        premultiplied: false,
+    });
+    overrides.push(image.clone());
+    image
+}
+
 struct Playback<'a, I> {
     renderer: &'a mut Renderer,
     document: DocumentId,
     inputs: &'a I,
     id: NodeId,
     bitmap: wgpu::Texture,
-    scene: Scene,
+    batch: SceneBatch,
     overrides: Vec<ImageData>,
     images: HashMap<Source, ImageData>,
-    pending: bool,
     changed: bool,
 }
 
@@ -523,32 +610,22 @@ impl<I: Inputs> Playback<'_, I> {
     }
 
     fn register_bitmap(&mut self, texture: wgpu::Texture) -> ImageData {
-        let image = self.renderer.register(&Image {
-            size: [texture.width(), texture.height()],
-            texture,
-            origin: [0, 0],
-            premultiplied: false,
-        });
-        self.overrides.push(image.clone());
-        image
+        register_override(self.renderer, &mut self.overrides, texture)
     }
 
     fn begin_batch(&mut self) {
-        if !self.pending {
-            let bitmap = self.register_bitmap(self.bitmap.clone());
-            self.scene.draw_image(
-                image_brush(&bitmap, ImageQuality::Low, 1.0),
-                Affine::IDENTITY,
-            );
-            self.pending = true;
-        }
+        let bitmap = &self.bitmap;
+        let renderer = &mut self.renderer;
+        let overrides = &mut self.overrides;
+        self.batch
+            .begin(|| register_override(renderer, overrides, bitmap.clone()));
     }
 
     fn finish_batch(&mut self) -> Result<(), Error> {
-        if self.pending {
-            self.bitmap = self.renderer.render(&self.scene, self.size())?;
-            self.scene.reset();
-            self.pending = false;
+        if self.batch.pending {
+            self.bitmap = self.renderer.render(&self.batch.scene, self.size())?;
+            self.batch.scene.reset();
+            self.batch.pending = false;
             self.changed = true;
         }
         Ok(())
@@ -557,7 +634,7 @@ impl<I: Inputs> Playback<'_, I> {
     fn draw(&mut self, state: &State, operation: impl FnOnce(&mut Scene)) -> Result<(), Error> {
         self.begin_batch();
         let bounds = self.bounds();
-        let scene = &mut self.scene;
+        let scene = &mut self.batch.scene;
         push_clips(scene, state);
         if state.compose != Compose::SrcOver {
             push_composite(scene, state.compose, Affine::IDENTITY, &bounds);
@@ -572,15 +649,15 @@ impl<I: Inputs> Playback<'_, I> {
             let pixels = self.renderer.render(&isolated, self.size())?;
             let filtered = self.inputs.filter(pixels, &state.filters);
             let image = self.register_bitmap(filtered);
-            self.scene.draw_image(
+            self.batch.scene.draw_image(
                 image_brush(&image, ImageQuality::Low, 1.0),
                 Affine::IDENTITY,
             );
         }
         if state.compose != Compose::SrcOver {
-            self.scene.pop_layer();
+            self.batch.scene.pop_layer();
         }
-        pop_clips(&mut self.scene, state);
+        pop_clips(&mut self.batch.scene, state);
         Ok(())
     }
 
@@ -627,30 +704,13 @@ impl<I: Inputs> Playback<'_, I> {
     }
 
     fn clear(&mut self, state: &State, rect: Rect) {
-        if rect.width() == 0.0 || rect.height() == 0.0 {
-            return;
-        }
         let bounds = self.bounds();
-        if state.clips.is_empty()
-            && state.matrix == Affine::IDENTITY
-            && rect.x0.min(rect.x1) <= bounds.x0
-            && rect.y0.min(rect.y1) <= bounds.y0
-            && rect.x0.max(rect.x1) >= bounds.x1
-            && rect.y0.max(rect.y1) >= bounds.y1
-        {
-            self.scene.reset();
-            self.pending = true;
-            return;
-        }
-        self.begin_batch();
-        // Erase using the rasterized rectangle's alpha, including antialiasing
-        // and the current clip. Vello's Clear operator covers its whole layer.
-        push_composite(&mut self.scene, Compose::DestOut, Affine::IDENTITY, &bounds);
-        push_clips(&mut self.scene, state);
-        self.scene
-            .fill(Fill::NonZero, state.matrix, Color::WHITE, None, &rect);
-        pop_clips(&mut self.scene, state);
-        self.scene.pop_layer();
+        let bitmap = &self.bitmap;
+        let renderer = &mut self.renderer;
+        let overrides = &mut self.overrides;
+        self.batch.clear(state, rect, bounds, || {
+            register_override(renderer, overrides, bitmap.clone())
+        });
     }
 
     fn draw_image(
@@ -770,7 +830,8 @@ impl<I: Inputs> Playback<'_, I> {
             height,
         };
         self.clear(&State::default(), rect + offset);
-        self.scene
+        self.batch
+            .scene
             .draw_image(image_brush(&pixels, ImageQuality::Low, 1.0), translation);
     }
 }
@@ -877,5 +938,243 @@ mod tests {
             vello_init_threads(Backend::Dx12, NonZeroUsize::new(4)),
             NonZeroUsize::new(4)
         );
+    }
+
+    fn dummy_bitmap(width: u32, height: u32) -> ImageData {
+        ImageData {
+            data: Blob::new(Arc::new([])),
+            format: ImageFormat::Rgba8,
+            alpha_type: ImageAlphaType::Alpha,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn axis_aligned_full_clear_resets_scene_without_registering_previous_bitmap() {
+        let bounds = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let cases = [
+            // Identity
+            (Affine::IDENTITY, Rect::new(0.0, 0.0, 200.0, 100.0)),
+            // HiDPI uniform scale (e.g. devicePixelRatio = 2)
+            (Affine::scale(2.0), Rect::new(0.0, 0.0, 100.0, 50.0)),
+            // Fractional scale
+            (Affine::scale(1.25), Rect::new(0.0, 0.0, 160.0, 80.0)),
+            // Non-uniform scale
+            (
+                Affine::scale_non_uniform(2.0, 4.0),
+                Rect::new(0.0, 0.0, 100.0, 25.0),
+            ),
+            // Scale with translation
+            (
+                Affine::translate((20.0, 10.0)) * Affine::scale(2.0),
+                Rect::new(-10.0, -5.0, 90.0, 45.0),
+            ),
+            // Negative scale (reflected axes)
+            (
+                Affine::new([-2.0, 0.0, 0.0, -2.0, 200.0, 100.0]),
+                Rect::new(0.0, 0.0, 100.0, 50.0),
+            ),
+            // Unnormalized rect with negative width/height
+            (Affine::scale(2.0), Rect::new(100.0, 50.0, 0.0, 0.0)),
+            // Oversized rect
+            (Affine::scale(2.0), Rect::new(-10.0, -5.0, 120.0, 60.0)),
+        ];
+
+        for (matrix, rect) in cases {
+            let state = State {
+                matrix,
+                alpha: 0.25,
+                compose: Compose::Xor,
+                filters: Arc::from([Filter::Invert(1.0)]),
+                ..State::default()
+            };
+            let mut batch = SceneBatch::default();
+            let mut registered = 0usize;
+            batch.clear(&state, rect, bounds, || {
+                registered += 1;
+                dummy_bitmap(200, 100)
+            });
+            assert_eq!(registered, 0, "matrix={matrix:?} rect={rect:?}");
+            assert!(batch.pending, "matrix={matrix:?} rect={rect:?}");
+            assert!(
+                batch.scene.encoding().is_empty(),
+                "matrix={matrix:?} rect={rect:?}"
+            );
+            assert!(
+                batch.scene.encoding().resources.patches.is_empty(),
+                "matrix={matrix:?} rect={rect:?}"
+            );
+
+            // A subsequent draw in the same batch must still avoid loading the previous bitmap.
+            batch.begin(|| {
+                registered += 1;
+                dummy_bitmap(200, 100)
+            });
+            assert_eq!(registered, 0, "matrix={matrix:?} rect={rect:?}");
+        }
+    }
+
+    #[test]
+    fn scaled_full_clear_drops_earlier_commands_in_the_same_batch() {
+        let bounds = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let mut batch = SceneBatch::default();
+        let mut registered = 0usize;
+        batch.begin(|| {
+            registered += 1;
+            dummy_bitmap(200, 100)
+        });
+        batch.scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::WHITE,
+            None,
+            &Rect::new(0.0, 0.0, 10.0, 10.0),
+        );
+        assert_eq!(registered, 1);
+        assert_eq!(batch.scene.encoding().resources.patches.len(), 1);
+
+        let state = State {
+            matrix: Affine::scale(2.0),
+            ..State::default()
+        };
+        batch.clear(&state, Rect::new(0.0, 0.0, 100.0, 50.0), bounds, || {
+            registered += 1;
+            dummy_bitmap(200, 100)
+        });
+        assert_eq!(registered, 1);
+        assert!(batch.pending);
+        assert!(batch.scene.encoding().is_empty());
+        assert!(batch.scene.encoding().resources.patches.is_empty());
+    }
+
+    #[test]
+    fn partial_clipped_rotated_and_skewed_clears_keep_previous_bitmap() {
+        let bounds = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let clip_path = Arc::new(Rect::new(0.0, 0.0, 100.0, 100.0).to_path(0.1));
+        let cases = [
+            // Scaled partial clear (short on x1 by 0.5 device px)
+            (
+                State {
+                    matrix: Affine::scale(2.0),
+                    ..State::default()
+                },
+                Rect::new(0.0, 0.0, 99.75, 50.0),
+            ),
+            // Scaled and shifted so x0 > 0
+            (
+                State {
+                    matrix: Affine::translate((1.0, 0.0)) * Affine::scale(2.0),
+                    ..State::default()
+                },
+                Rect::new(0.0, 0.0, 100.0, 50.0),
+            ),
+            // Clipped full clear under identity
+            (
+                State {
+                    clips: vec![(clip_path.clone(), Fill::NonZero)],
+                    ..State::default()
+                },
+                bounds,
+            ),
+            // Clipped full clear under scale(2)
+            (
+                State {
+                    matrix: Affine::scale(2.0),
+                    clips: vec![(clip_path, Fill::NonZero)],
+                    ..State::default()
+                },
+                Rect::new(0.0, 0.0, 100.0, 50.0),
+            ),
+            // Rotated clear covering the entire bitmap
+            (
+                State {
+                    matrix: Affine::rotate(std::f64::consts::FRAC_PI_4),
+                    ..State::default()
+                },
+                Rect::new(-500.0, -500.0, 500.0, 500.0),
+            ),
+            // Exact 90-degree rotation (non-zero b/c)
+            (
+                State {
+                    matrix: Affine::new([0.0, 1.0, -1.0, 0.0, 200.0, 0.0]),
+                    ..State::default()
+                },
+                Rect::new(0.0, 0.0, 100.0, 200.0),
+            ),
+            // Skewed clear covering the entire bitmap
+            (
+                State {
+                    matrix: Affine::skew(0.5, 0.0),
+                    ..State::default()
+                },
+                Rect::new(-500.0, -500.0, 500.0, 500.0),
+            ),
+        ];
+
+        for (state, rect) in cases {
+            let mut batch = SceneBatch::default();
+            let mut registered = 0usize;
+            batch.clear(&state, rect, bounds, || {
+                registered += 1;
+                dummy_bitmap(200, 100)
+            });
+            assert_eq!(registered, 1, "matrix={:?} rect={rect:?}", state.matrix);
+            assert!(batch.pending, "matrix={:?} rect={rect:?}", state.matrix);
+            assert!(
+                !batch.scene.encoding().is_empty(),
+                "matrix={:?} rect={rect:?}",
+                state.matrix
+            );
+            assert_eq!(
+                batch.scene.encoding().resources.patches.len(),
+                1,
+                "matrix={:?} rect={rect:?}",
+                state.matrix
+            );
+        }
+    }
+
+    #[test]
+    fn clear_ignores_zero_area_and_rejects_degenerate_inputs() {
+        let bounds = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let scaled = State {
+            matrix: Affine::scale(2.0),
+            ..State::default()
+        };
+        let mut batch = SceneBatch::default();
+        let mut registered = 0usize;
+        batch.clear(&scaled, Rect::new(0.0, 0.0, 0.0, 50.0), bounds, || {
+            registered += 1;
+            dummy_bitmap(200, 100)
+        });
+        assert_eq!(registered, 0);
+        assert!(!batch.pending);
+        assert!(batch.scene.encoding().is_empty());
+
+        let singular = State {
+            matrix: Affine::scale_non_uniform(0.0, 2.0),
+            ..State::default()
+        };
+        assert!(!clear_covers_bounds(
+            &singular,
+            Rect::new(-100.0, 0.0, 100.0, 50.0),
+            bounds
+        ));
+        assert!(!clear_covers_bounds(
+            &scaled,
+            Rect::new(f64::NAN, 0.0, 100.0, 50.0),
+            bounds
+        ));
+        assert!(!clear_covers_bounds(
+            &scaled,
+            Rect::new(f64::NEG_INFINITY, 0.0, f64::INFINITY, 50.0),
+            bounds
+        ));
+        assert!(!clear_covers_bounds(
+            &scaled,
+            Rect::new(0.0, 0.0, 100.0, 50.0),
+            Rect::ZERO
+        ));
     }
 }
