@@ -2,7 +2,12 @@
 
 mod residency;
 
-use std::{collections::HashMap, sync::mpsc};
+pub use self::residency::CanvasMemoryStats;
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, mpsc},
+};
 
 use guillotiere::{AllocId, AtlasAllocator, size2};
 use oxreact_types::{
@@ -14,8 +19,11 @@ use oxreact_types::{
 };
 use wgpu::util::StagingBelt;
 
-use self::residency::{CanvasKey, Offloaded};
-use super::effects::Effects;
+use self::residency::{Offloaded, bitmap_bytes};
+use super::{
+    canvas_memory::{CanvasKey, CanvasMemory, Pool},
+    effects::Effects,
+};
 use crate::{
     Error, extent,
     scope::{self, Failure, Next},
@@ -47,6 +55,9 @@ pub(super) struct Resource {
     /// A canvas version whose bitmap is not on the GPU. `levels` is empty
     /// while it is set, and the next use puts the bitmap back.
     offloaded: Option<Offloaded>,
+    /// A canvas version nothing has drawn into yet: transparent, so
+    /// eviction needs no readback.
+    pristine: bool,
 }
 
 impl Resource {
@@ -76,6 +87,8 @@ pub(super) struct Resources {
     belt: StagingBelt,
     /// Canvas failures for the page's console, oldest first.
     warnings: Vec<String>,
+    /// Canvas bytes on the GPU and the order canvases were used in.
+    memory: CanvasMemory,
 }
 
 /// One atlas page as the atlas overlay shows it.
@@ -107,7 +120,7 @@ impl Resources {
             .collect()
     }
 
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, pool: Arc<Pool>) -> Self {
         Self {
             watermark: ResourceSeq(0),
             floor: ResourceSeq(0),
@@ -118,6 +131,7 @@ impl Resources {
             pages: Vec::new(),
             belt: StagingBelt::new(device.clone(), BELT_CHUNK),
             warnings: Vec::new(),
+            memory: CanvasMemory::new(pool),
         }
     }
 
@@ -228,6 +242,9 @@ impl Resources {
             self.apply_one(device, queue, effects, canvas, &mut encoder, message)
         });
         self.flush_uploads(queue, &mut encoder);
+        // Each drain is one step of the canvas use clock; a frame's own
+        // canvases are touched after it, in the next step.
+        self.memory.end_frame();
         result.map(|()| self.watermark)
     }
 
@@ -338,6 +355,7 @@ impl Resources {
             ResourceUpdate::ResizeCanvas { id, size } => {
                 self.resize_canvas(device, canvas, document, id, size, seq)?;
                 self.watermark = seq;
+                self.enforce_budget(device, queue, canvas);
                 return Ok(());
             }
             ResourceUpdate::SubmitCanvas { id, stream } => {
@@ -346,6 +364,7 @@ impl Resources {
                 self.flush_uploads(queue, encoder);
                 self.submit_canvas(device, queue, effects, canvas, (document, id, seq), &stream)?;
                 self.watermark = seq;
+                self.enforce_budget(device, queue, canvas);
                 return Ok(());
             }
         };
@@ -389,6 +408,7 @@ impl Resources {
                 born: seq,
                 freed: None,
                 offloaded: None,
+                pristine: false,
             },
         );
         self.watermark = seq;
@@ -411,7 +431,10 @@ impl Resources {
             return Ok(());
         }
         match scope::scoped(device, || texture(device, size, crate::SCENE_FORMAT)) {
-            (target, None) => self.add_canvas_version(canvas, document, id, seq, Some(target)),
+            (target, None) => {
+                self.add_canvas_version(canvas, document, id, seq, Some(target));
+                self.mark_pristine((document, id));
+            }
             // A new bitmap is transparent, so a blank version loses nothing:
             // the first draw allocates it again.
             (_, Some(Failure::OutOfMemory(message))) => {
@@ -438,6 +461,10 @@ impl Resources {
         bitmap: Option<wgpu::Texture>,
     ) {
         canvas.forget(document, oxreact_canvas::Source::Canvas(id));
+        self.memory.touch((document, id));
+        if let Some(texture) = &bitmap {
+            self.memory.add(bitmap_bytes(texture));
+        }
         let versions = self.canvases.entry((document, id)).or_default();
         if let Some(previous) = versions.last_mut().filter(|v| v.freed.is_none()) {
             previous.freed = Some(seq);
@@ -458,6 +485,7 @@ impl Resources {
             born: seq,
             freed: None,
             offloaded: None,
+            pristine: false,
         });
     }
 
@@ -764,8 +792,18 @@ impl Resources {
             let resource = self.entries.remove(&key).expect("retired key is present");
             self.release(resource.levels);
         }
-        self.canvases.retain(|_, versions| {
-            versions.retain(|version| version.freed.is_none_or(|seq| watermark < seq));
+        let memory = &mut self.memory;
+        self.canvases.retain(|key, versions| {
+            versions.retain(|version| {
+                let keep = version.freed.is_none_or(|seq| watermark < seq);
+                if !keep {
+                    memory.sub(version.canvas_bytes());
+                }
+                keep
+            });
+            if versions.is_empty() {
+                memory.forget(*key);
+            }
             !versions.is_empty()
         });
         self.floor = watermark;
@@ -1091,5 +1129,100 @@ mod tests {
         };
         assert!(edges(&fill) > 20 && edges(&stroke) > 20);
         assert!(interior(&fill) > interior(&stroke) + 20);
+    }
+
+    fn jcv1(records: &[(u8, Vec<u8>)]) -> Arc<[u8]> {
+        let mut body = Vec::new();
+        for (opcode, payload) in records {
+            body.extend([*opcode, 0, 0, 0]);
+            body.extend((payload.len() as u32).to_le_bytes());
+            body.extend(payload);
+            body.resize(body.len().next_multiple_of(8), 0);
+        }
+        let mut stream = b"JCV1".to_vec();
+        stream.extend(((12 + body.len()) as u32).to_le_bytes());
+        stream.extend((records.len() as u32).to_le_bytes());
+        stream.extend(body);
+        stream.into()
+    }
+
+    /// putImageData of an opaque gradient over the whole `size` canvas.
+    fn put_pattern([width, height]: [u32; 2], seed: u8) -> Arc<[u8]> {
+        let mut payload = Vec::new();
+        payload.extend(0i32.to_le_bytes());
+        payload.extend(0i32.to_le_bytes());
+        payload.extend(width.to_le_bytes());
+        payload.extend(height.to_le_bytes());
+        for y in 0..height {
+            for x in 0..width {
+                payload.extend([x as u8 ^ seed, y as u8, seed, 255]);
+            }
+        }
+        jcv1(&[(25, payload)])
+    }
+
+    /// drawImage of all of `source` at the origin.
+    fn draw_canvas(source: NodeId, [width, height]: [u32; 2]) -> Arc<[u8]> {
+        let mut payload = Vec::new();
+        payload.extend(1u32.to_le_bytes());
+        payload.extend(source.raw().to_le_bytes());
+        let rect = [0.0, 0.0, f64::from(width), f64::from(height)];
+        for value in rect.iter().chain(&rect) {
+            payload.extend(value.to_le_bytes());
+        }
+        jcv1(&[(23, payload)])
+    }
+
+    #[test]
+    fn evicted_canvases_come_back_with_the_same_pixels() {
+        if std::env::var("OXREACT_GPU_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let mut gpu = pollster::block_on(StaticRenderer::headless()).unwrap();
+        // A one-byte budget: every canvas outside the last two frames goes.
+        gpu.resources.memory = CanvasMemory::new(Arc::new(Pool::new(1)));
+        let (sender, updates) = oxreact_types::render::resource_channel();
+        let size = [48, 20];
+        let [a, b, c] = [1, 2, 3].map(|slot| NodeId::new(slot, 0).unwrap());
+        let draw = |gpu: &mut StaticRenderer, id, stream| {
+            sender
+                .send(ResourceUpdate::ResizeCanvas { id, size })
+                .unwrap();
+            let prefix = sender
+                .send(ResourceUpdate::SubmitCanvas { id, stream })
+                .unwrap();
+            assert_eq!(gpu.drain_resources(&updates).unwrap(), prefix);
+            prefix
+        };
+        let drawn = draw(&mut gpu, a, put_pattern(size, 7));
+        let before = gpu.read_canvas(a, drawn, None).unwrap().rgba;
+        assert_eq!(gpu.canvas_memory().evicted, 0);
+        for _ in 0..3 {
+            gpu.drain_resources(&updates).unwrap();
+        }
+        let later = draw(&mut gpu, b, put_pattern(size, 99));
+        let stats = gpu.canvas_memory();
+        assert_eq!(stats.evicted, 1, "{stats:?}");
+        // The gradient has no runs: one literal header over its pixels.
+        assert_eq!(stats.host_bytes, u64::from(size[0] * size[1] * 4) + 4);
+        assert!(
+            gpu.resources
+                .canvas(DocumentId::ROOT, a, later)
+                .unwrap()
+                .levels
+                .is_empty()
+        );
+
+        // A readback puts the bitmap back as it was.
+        assert_eq!(gpu.read_canvas(a, later, None).unwrap().rgba, before);
+        assert_eq!(gpu.canvas_memory().evicted, 0);
+
+        // So does a drawImage from it, after it was evicted again.
+        for _ in 0..3 {
+            gpu.drain_resources(&updates).unwrap();
+        }
+        let copied = draw(&mut gpu, c, draw_canvas(a, size));
+        assert_eq!(gpu.read_canvas(c, copied, None).unwrap().rgba, before);
+        assert_eq!(gpu.read_canvas(a, copied, None).unwrap().rgba, before);
     }
 }

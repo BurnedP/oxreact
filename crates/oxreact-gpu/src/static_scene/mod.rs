@@ -2,6 +2,7 @@
 
 mod atlas;
 mod background;
+mod canvas_memory;
 mod color;
 mod debug;
 mod depth;
@@ -10,6 +11,7 @@ mod instances;
 mod overdraw;
 mod paths;
 mod resources;
+mod spill;
 mod tiles;
 
 use std::{collections::HashSet, fmt, sync::mpsc, time::Duration};
@@ -68,6 +70,7 @@ struct CachedDragImage {
     target: Target,
 }
 
+pub use resources::CanvasMemoryStats;
 pub use tiles::TileStats;
 
 /// How much memory [`StaticRenderer::trim`] gives back.
@@ -175,7 +178,10 @@ impl StaticRenderer {
         Self {
             raster,
             effects,
-            resources: Resources::new(&device),
+            resources: Resources::new(
+                &device,
+                canvas_memory::Pool::shared(adapter.get_info().device_type),
+            ),
             device,
             queue,
             adapter_info: adapter.get_info(),
@@ -658,6 +664,12 @@ impl StaticRenderer {
         self.tile_stats
     }
 
+    /// Where this window's canvas bitmaps are: on the GPU, evicted to host
+    /// memory, or blank after a failed allocation.
+    pub fn canvas_memory(&self) -> CanvasMemoryStats {
+        self.resources.canvas_stats()
+    }
+
     /// Canvas failures since the last call, for the page console.
     pub fn take_warnings(&mut self) -> Vec<String> {
         self.resources.take_warnings()
@@ -835,6 +847,8 @@ impl StaticRenderer {
 
     fn prepare(&mut self, frame: &CommittedFrame) -> Result<Prepared, Error> {
         self.validate_frame(frame)?;
+        self.resources
+            .prepare_frame(&self.device, &self.queue, &mut self.canvas, frame);
         let scale = frame.viewport.scale;
         let matrices = world_transforms(&frame.frame.property_trees);
         let paths = Paths::prepare(

@@ -21,7 +21,7 @@ pub use selection::{
     format_selection_log, log_selection, select_with_source,
 };
 pub use startup::StartupSpan;
-pub use static_scene::{CanvasPixels, StaticRenderer, TileStats, Trim};
+pub use static_scene::{CanvasMemoryStats, CanvasPixels, StaticRenderer, TileStats, Trim};
 pub use window::{
     SharedWindowRenderer, StaticWindowRenderer, WindowGraphics, WindowRenderer, WindowSurface,
 };
