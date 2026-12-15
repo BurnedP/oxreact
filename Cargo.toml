@@ -4,7 +4,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["vendor/crash-context", "vendor/minidump-writer", "vendor/crash-handler", "vendor/minidumper", "vendor/avif-parse", "vendor/mac-usernotifications", "vendor/parley_engine", "vendor/rav1d", "vendor/stylo"]
+exclude = ["vendor/crash-context", "vendor/minidump-writer", "vendor/crash-handler", "vendor/minidumper", "vendor/avif-parse", "vendor/mac-usernotifications", "vendor/parley_engine", "vendor/rav1d", "vendor/stylo", "vendor/vello_encoding"]
 
 [workspace.package]
 version = "0.6.1"
@@ -49,6 +49,7 @@ avif-parse = { path = "vendor/avif-parse" }
 parley_engine = { path = "vendor/parley_engine" }
 rav1d = { path = "vendor/rav1d" }
 stylo = { path = "vendor/stylo" }
+vello_encoding = { path = "vendor/vello_encoding" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

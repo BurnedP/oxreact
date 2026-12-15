@@ -462,6 +462,7 @@ impl Renderer {
         let anchored = anchor_atlas(scene);
         let scene = anchored.as_ref().unwrap_or(scene);
         timing::gpu_wait(device, timing::Stage::SyncWait);
+        let dropped = vello_encoding::dropped_images();
         let raster = timing::span(timing::Stage::Vello);
         vello.render_to_texture(
             device,
@@ -476,6 +477,10 @@ impl Renderer {
             },
         )?;
         drop(raster);
+        timing::count(
+            timing::Count::DroppedImages,
+            vello_encoding::dropped_images().saturating_sub(dropped),
+        );
         timing::gpu_wait(device, timing::Stage::VelloGpu);
         // Vello 0.12 takes a fast path for patchless scenes (such as solid
         // paths or text coverage masks) that returns an empty atlas size and

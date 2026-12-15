@@ -12,6 +12,8 @@ publish.workspace = true
 oxreact-types.workspace = true
 skrifa = "=0.49.0"
 vello = { version = "=0.12.0", default-features = false, features = ["wgpu"] }
+# Patched in vendor/vello_encoding; read for its dropped-image counter.
+vello_encoding = "=0.12.0"
 # Backend-neutral: oxreact-gpu enables the platform backend and creates devices.
 wgpu = { version = "=30.0.2", default-features = false, features = ["std", "wgsl"] }
 

@@ -190,10 +190,12 @@ pub enum Count {
     UploadBytes,
     /// Bytes of canvas bitmap textures allocated.
     AllocBytes,
+    /// Images Vello left undrawn because its atlas was full.
+    DroppedImages,
 }
 
 impl Count {
-    pub const ALL: [Count; 11] = [
+    pub const ALL: [Count; 12] = [
         Count::Canvases,
         Count::EmptyCanvases,
         Count::Rasters,
@@ -205,6 +207,7 @@ impl Count {
         Count::StreamBytes,
         Count::UploadBytes,
         Count::AllocBytes,
+        Count::DroppedImages,
     ];
 
     /// The count's name in timing output.
@@ -221,6 +224,7 @@ impl Count {
             Count::StreamBytes => "streamBytes",
             Count::UploadBytes => "uploadBytes",
             Count::AllocBytes => "allocBytes",
+            Count::DroppedImages => "droppedImages",
         }
     }
 }
