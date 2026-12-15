@@ -4,15 +4,18 @@
 //! A canvas version loses its texture in two ways:
 //!
 //! - Eviction. While the process's canvas bytes exceed the budget
-//!   (`canvas_memory`), the least recently used canvases outside the last
-//!   two frames are read back into host memory ([`Offloaded::Host`]) and
+//!   (`canvas_memory`), the least recently used canvases the current frame
+//!   has not used are read back into host memory ([`Offloaded::Host`]) and
 //!   their textures dropped. A canvas is a bitmap that later draws build on,
 //!   and the runtime keeps no recording of how it was drawn, so a host copy
 //!   is the only exact way back.
-//! - An allocation that ran the device out of memory ([`Offloaded::Blank`]).
+//! - It never had one ([`Offloaded::Blank`]): a resized canvas is
+//!   transparent and gets a texture from its first draw, and a draw that
+//!   ran the device out of memory leaves its canvas blank.
 //!
-//! The next use (a frame that shows the canvas, a draw into it, a
-//! `drawImage` from it, a readback) uploads the bitmap again, byte for byte.
+//! The next use of an evicted canvas (a frame that shows it, a draw into
+//! it, a `drawImage` from it, a readback) uploads the bitmap again, byte for
+//! byte. A blank canvas needs a texture only for a readback.
 
 use std::sync::mpsc;
 
@@ -20,7 +23,7 @@ use oxreact_paint::{CommittedFrame, ImageSource, Primitive};
 use oxreact_types::render::ResourceSeq;
 
 use super::super::{
-    canvas_memory::{CanvasKey, Protect, eviction_need},
+    canvas_memory::{CanvasKey, eviction_need},
     spill::HostBitmap,
 };
 use super::{Placement, Resource, Resources, texture};
@@ -56,6 +59,14 @@ pub(super) fn bitmap_bytes(texture: &wgpu::Texture) -> u64 {
 impl Resource {
     fn live_at(&self, prefix: ResourceSeq) -> bool {
         self.born <= prefix && self.freed.is_none_or(|seq| prefix < seq)
+    }
+
+    /// The size of a blank version, which has no texture yet.
+    pub(super) fn blank_size(&self) -> Option<[u32; 2]> {
+        match self.offloaded {
+            Some(Offloaded::Blank(size)) => Some(size),
+            _ => None,
+        }
     }
 
     /// Bytes of this canvas version's textures on the GPU.
@@ -133,15 +144,7 @@ impl Resources {
     /// bitmap of `size`.
     pub(super) fn mark_blank(&mut self, key: CanvasKey, size: [u32; 2]) {
         if let Some(version) = self.canvases.get_mut(&key).and_then(|v| v.last_mut()) {
-            debug_assert!(version.levels.is_empty());
             version.offloaded = Some(Offloaded::Blank(size));
-        }
-    }
-
-    /// Note that the canvas's newest version was only allocated, not drawn.
-    pub(super) fn mark_pristine(&mut self, key: CanvasKey) {
-        if let Some(version) = self.canvases.get_mut(&key).and_then(|v| v.last_mut()) {
-            version.pristine = true;
         }
     }
 
@@ -162,23 +165,27 @@ impl Resources {
             self.memory.touch((document, source));
         }
         let prefix = self.watermark;
-        if !self.ensure_canvas(device, queue, canvas, key, prefix) {
+        // A blank target or source needs no texture: playback starts from
+        // transparent pixels, and a blank source draws nothing.
+        if self.is_in_host_memory(key, prefix)
+            && !self.ensure_canvas(device, queue, canvas, key, prefix)
+        {
             self.warn(format!(
-                "canvas {} left blank: no GPU memory for its bitmap",
+                "canvas {} skipped a draw: no GPU memory to restore its bitmap",
                 id.raw()
             ));
         }
         for source in sources.into_iter().filter(|&source| source != id) {
-            if !self.ensure_canvas(device, queue, canvas, (document, source), prefix) {
+            let source = (document, source);
+            if self.is_in_host_memory(source, prefix)
+                && !self.ensure_canvas(device, queue, canvas, source, prefix)
+            {
                 self.warn(format!(
                     "canvas {} drew nothing from canvas {}: no GPU memory for it",
                     id.raw(),
-                    source.raw()
+                    source.1.raw()
                 ));
             }
-        }
-        if let Some(version) = self.canvases.get_mut(&key).and_then(|v| v.last_mut()) {
-            version.pristine = false;
         }
         Ok(())
     }
@@ -202,7 +209,9 @@ impl Resources {
             };
             let key = (item.document, id);
             self.memory.touch(key);
-            if !self.ensure_canvas(device, queue, canvas, key, prefix) {
+            if self.is_in_host_memory(key, prefix)
+                && !self.ensure_canvas(device, queue, canvas, key, prefix)
+            {
                 self.warn(format!(
                     "canvas {} is not shown: no GPU memory for its bitmap",
                     id.raw()
@@ -251,6 +260,10 @@ impl Resources {
         false
     }
 
+    fn is_in_host_memory(&self, key: CanvasKey, prefix: ResourceSeq) -> bool {
+        matches!(self.offloaded(key, prefix), Some(Offloaded::Host(_)))
+    }
+
     fn offloaded(&self, key: CanvasKey, prefix: ResourceSeq) -> Option<&Offloaded> {
         self.canvases
             .get(&key)?
@@ -288,7 +301,7 @@ impl Resources {
         canvas: &mut oxreact_canvas::Renderer,
     ) {
         if let Some(need) = self.memory.need() {
-            self.evict(device, queue, canvas, need, Protect::Recent);
+            self.evict(device, queue, canvas, need);
         }
     }
 
@@ -316,7 +329,7 @@ impl Resources {
             self.memory.touch(key);
         }
         if let Some(need) = eviction_need(used, budget) {
-            self.evict(device, queue, canvas, need, Protect::Current);
+            self.evict(device, queue, canvas, need);
         }
         let _ = device.poll(wgpu::PollType::Wait {
             submission_index: None,
@@ -330,7 +343,6 @@ impl Resources {
         queue: &wgpu::Queue,
         canvas: &mut oxreact_canvas::Renderer,
         need: u64,
-        protect: Protect,
     ) {
         let candidates: Vec<_> = self
             .canvases
@@ -341,7 +353,7 @@ impl Resources {
                 (bytes > 0).then_some((*key, bytes))
             })
             .collect();
-        let victims = self.memory.plan(candidates, need, protect);
+        let victims = self.memory.plan(candidates, need);
         let mut batch = Vec::new();
         let mut staged = 0;
         for key in victims {
@@ -351,11 +363,6 @@ impl Resources {
             let Some(level) = version.levels.first() else {
                 continue;
             };
-            if version.pristine {
-                let size = [level.rect[2], level.rect[3]];
-                self.offload(canvas, key, Offloaded::Blank(size));
-                continue;
-            }
             let texture = level.texture.clone();
             staged += bitmap_bytes(&texture);
             batch.push((key, texture));

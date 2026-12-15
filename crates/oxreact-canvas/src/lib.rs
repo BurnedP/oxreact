@@ -97,6 +97,17 @@ pub trait Inputs {
     fn filter(&self, source: wgpu::Texture, filters: &[Filter]) -> wgpu::Texture;
 }
 
+/// The bitmap a submit draws over.
+#[derive(Clone, Copy, Debug)]
+pub enum Target<'a> {
+    /// The canvas's current bitmap.
+    Bitmap(&'a wgpu::Texture),
+    /// A transparent bitmap of this size that has no texture yet, such as a
+    /// canvas that was resized and not drawn since. Drawing over it needs no
+    /// texture for the previous pixels.
+    Blank([u32; 2]),
+}
+
 /// Mutable drawing context. The resident bitmap and draw state advance
 /// together only after a validated submit finishes encoding.
 #[derive(Clone, Debug, Default)]
@@ -268,7 +279,7 @@ impl Renderer {
         document: DocumentId,
         id: NodeId,
         context: &mut Context,
-        bitmap: &wgpu::Texture,
+        target: Target<'_>,
         stream: &[u8],
         inputs: &impl Inputs,
     ) -> Result<Option<wgpu::Texture>, Error> {
@@ -280,7 +291,14 @@ impl Renderer {
             document,
             inputs,
             id,
-            bitmap: bitmap.clone(),
+            size: match target {
+                Target::Bitmap(bitmap) => [bitmap.width(), bitmap.height()],
+                Target::Blank(size) => size,
+            },
+            bitmap: match target {
+                Target::Bitmap(bitmap) => Some(bitmap.clone()),
+                Target::Blank(_) => None,
+            },
             batch: SceneBatch::default(),
             overrides: Vec::new(),
             images: HashMap::new(),
@@ -289,7 +307,7 @@ impl Renderer {
         playback.play(commands, &mut next)?;
         playback.finish_batch()?;
         *context = next;
-        Ok(playback.changed.then(|| playback.bitmap.clone()))
+        Ok(playback.changed.then(|| playback.bitmap.clone()).flatten())
     }
 
     /// Forget a source whose bitmap was replaced or freed by the queue.
@@ -515,6 +533,17 @@ fn clear_covers_bounds(state: &State, rect: Rect, bounds: Rect) -> bool {
         && y0.max(y1) >= bounds.y1
 }
 
+/// Stands in for previous pixels that a pending batch never loads.
+fn transparent_image() -> ImageData {
+    ImageData {
+        data: Blob::new(Arc::new([])),
+        format: ImageFormat::Rgba8,
+        alpha_type: ImageAlphaType::Alpha,
+        width: 0,
+        height: 0,
+    }
+}
+
 fn register_override(
     renderer: &mut Renderer,
     overrides: &mut Vec<ImageData>,
@@ -535,7 +564,10 @@ struct Playback<'a, I> {
     document: DocumentId,
     inputs: &'a I,
     id: NodeId,
-    bitmap: wgpu::Texture,
+    /// The previous pixels; `None` while they are transparent and have no
+    /// texture.
+    bitmap: Option<wgpu::Texture>,
+    size: [u32; 2],
     batch: SceneBatch,
     overrides: Vec<ImageData>,
     images: HashMap<Source, ImageData>,
@@ -640,7 +672,7 @@ impl<I: Inputs> Playback<'_, I> {
     }
 
     fn size(&self) -> [u32; 2] {
-        [self.bitmap.width(), self.bitmap.height()]
+        self.size
     }
 
     fn bounds(&self) -> Rect {
@@ -653,7 +685,11 @@ impl<I: Inputs> Playback<'_, I> {
     }
 
     fn begin_batch(&mut self) {
-        let bitmap = &self.bitmap;
+        let Some(bitmap) = &self.bitmap else {
+            // Transparent previous pixels contribute nothing to the scene.
+            self.batch.pending = true;
+            return;
+        };
         let renderer = &mut self.renderer;
         let overrides = &mut self.overrides;
         self.batch
@@ -662,7 +698,7 @@ impl<I: Inputs> Playback<'_, I> {
 
     fn finish_batch(&mut self) -> Result<(), Error> {
         if self.batch.pending {
-            self.bitmap = self.renderer.render(&self.batch.scene, self.size())?;
+            self.bitmap = Some(self.renderer.render(&self.batch.scene, self.size())?);
             self.batch.scene.reset();
             self.batch.pending = false;
             self.changed = true;
@@ -744,7 +780,16 @@ impl<I: Inputs> Playback<'_, I> {
 
     fn clear(&mut self, state: &State, rect: Rect) {
         let bounds = self.bounds();
-        let bitmap = &self.bitmap;
+        let Some(bitmap) = &self.bitmap else {
+            // Clearing transparent pixels changes nothing, but the batch now
+            // draws (a putImageData clears its rectangle first).
+            if !self.batch.pending {
+                self.batch.pending = true;
+                return;
+            }
+            self.batch.clear(state, rect, bounds, transparent_image);
+            return;
+        };
         let renderer = &mut self.renderer;
         let overrides = &mut self.overrides;
         self.batch.clear(state, rect, bounds, || {
@@ -764,7 +809,10 @@ impl<I: Inputs> Playback<'_, I> {
         }
         let image = if source == Source::Canvas(self.id) {
             self.finish_batch()?;
-            self.register_bitmap(self.bitmap.clone())
+            let Some(bitmap) = self.bitmap.clone() else {
+                return Ok(());
+            };
+            self.register_bitmap(bitmap)
         } else if let Some(image) = self.images.get(&source) {
             image.clone()
         } else if let Some(data) = self.inputs.image(source) {

@@ -137,15 +137,6 @@ pub(super) fn eviction_need(used: u64, budget: u64) -> Option<u64> {
     (used > budget).then(|| used - budget / 4 * 3)
 }
 
-/// Which canvases a pass may evict.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Protect {
-    /// Keep what the current and the previous frame used.
-    Recent,
-    /// After an allocation failed: keep only what the current frame used.
-    Current,
-}
-
 /// One window's canvas bytes and use order.
 #[derive(Debug)]
 pub(super) struct CanvasMemory {
@@ -213,18 +204,18 @@ impl CanvasMemory {
     }
 
     /// Pick the least recently used of `candidates` (key and resident bytes)
-    /// that `protect` allows, until they free at least `need` bytes or none
-    /// is left.
+    /// that the current frame has not used, until they free at least `need`
+    /// bytes or none is left. The current frame is the last frame prepared
+    /// and the resource drain in progress. Canvases the previous frame used
+    /// are not kept: on a zoom change the page draws a new canvas for every
+    /// element in one drain, and the previous zoom's canvases are garbage
+    /// that would otherwise double the peak.
     pub fn plan(
         &mut self,
         candidates: impl IntoIterator<Item = (CanvasKey, u64)>,
         need: u64,
-        protect: Protect,
     ) -> Vec<CanvasKey> {
-        let keep_from = match protect {
-            Protect::Recent => self.clock - 1,
-            Protect::Current => self.clock,
-        };
+        let keep_from = self.clock;
         let mut eligible: Vec<_> = candidates
             .into_iter()
             .map(|(key, bytes)| (self.uses.get(&key).copied().unwrap_or(0), key, bytes))
@@ -325,9 +316,9 @@ mod tests {
     }
 
     #[test]
-    fn eviction_takes_the_least_recently_used_outside_the_last_two_frames() {
+    fn eviction_takes_the_least_recently_used_outside_the_current_frame() {
         let mut memory = CanvasMemory::new(Arc::new(Pool::new(0)));
-        // Never used (resized and never drawn or shown) counts as oldest.
+        // Never used counts as oldest.
         memory.touch(key(1)); // frame 1
         memory.end_frame();
         memory.touch(key(2)); // frame 2
@@ -336,18 +327,12 @@ mod tests {
         memory.end_frame();
         memory.touch(key(4)); // frame 4: current
         let all = [1, 2, 3, 4, 5].map(|n| (key(n), 10));
-        assert_eq!(
-            memory.plan(all, 25, Protect::Recent),
-            [key(5), key(1), key(2)]
-        );
-        assert_eq!(memory.plan(all, 5, Protect::Recent), [key(5)]);
-        assert_eq!(
-            memory.plan(all, 1000, Protect::Current),
-            [key(5), key(1), key(2), key(3)]
-        );
+        assert_eq!(memory.plan(all, 25), [key(5), key(1), key(2)]);
+        assert_eq!(memory.plan(all, 5), [key(5)]);
+        assert_eq!(memory.plan(all, 1000), [key(5), key(1), key(2), key(3)]);
         // Touching again moves a canvas to the back.
         memory.touch(key(1));
-        assert_eq!(memory.plan(all, 1000, Protect::Recent), [key(5), key(2)]);
+        assert_eq!(memory.plan(all, 1000), [key(5), key(2), key(3)]);
     }
 
     #[test]
@@ -356,16 +341,14 @@ mod tests {
         memory.add(40);
         memory.touch(key(1));
         assert_eq!(memory.need(), Some(40 - 6));
-        assert!(memory.plan([(key(1), 40)], 34, Protect::Recent).is_empty());
+        assert!(memory.plan([(key(1), 40)], 34).is_empty());
         assert_eq!(memory.need(), None);
-        memory.end_frame();
-        assert_eq!(memory.need(), Some(34));
-        assert!(memory.plan([(key(1), 40)], 34, Protect::Recent).is_empty());
         memory.add(1);
         assert_eq!(memory.need(), Some(35));
+        assert!(memory.plan([(key(1), 40)], 35).is_empty());
         memory.end_frame();
-        memory.end_frame();
-        assert_eq!(memory.plan([(key(1), 40)], 35, Protect::Recent), [key(1)]);
+        assert_eq!(memory.need(), Some(35));
+        assert_eq!(memory.plan([(key(1), 40)], 35), [key(1)]);
     }
 
     #[test]
@@ -376,9 +359,6 @@ mod tests {
         memory.end_frame();
         memory.forget(key(1));
         memory.touch(key(2));
-        assert_eq!(
-            memory.plan([(key(1), 1), (key(2), 1)], 10, Protect::Current),
-            [key(1)]
-        );
+        assert_eq!(memory.plan([(key(1), 1), (key(2), 1)], 10), [key(1)]);
     }
 }
