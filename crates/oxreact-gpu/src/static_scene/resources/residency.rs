@@ -27,7 +27,10 @@ use super::super::{
     spill::HostBitmap,
 };
 use super::{Placement, Resource, Resources, texture};
-use crate::scope::{self, Next};
+use crate::{
+    scope::{self, Next},
+    timing,
+};
 
 /// The most canvas failures kept for the page console between two reads.
 const MAX_WARNINGS: usize = 32;
@@ -233,6 +236,7 @@ impl Resources {
         let Some(size) = self.offloaded(key, prefix).map(Offloaded::size) else {
             return true;
         };
+        let _residency = timing::span(timing::Stage::Residency);
         for retried in [false, true] {
             let (bitmap, failure) = scope::scoped(device, || {
                 let bitmap = texture(device, size, crate::SCENE_FORMAT);
@@ -344,6 +348,7 @@ impl Resources {
         canvas: &mut oxreact_canvas::Renderer,
         need: u64,
     ) {
+        let _residency = timing::span(timing::Stage::Residency);
         let candidates: Vec<_> = self
             .canvases
             .iter()

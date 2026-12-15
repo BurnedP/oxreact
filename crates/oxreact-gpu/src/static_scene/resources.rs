@@ -27,6 +27,7 @@ use super::{
 use crate::{
     Error, extent,
     scope::{self, Failure, Next},
+    timing,
 };
 
 #[derive(Clone, Debug)]
@@ -234,6 +235,7 @@ impl Resources {
         canvas: &mut oxreact_canvas::Renderer,
         messages: impl IntoIterator<Item = ResourceMessage>,
     ) -> Result<ResourceSeq, Error> {
+        let _drain = timing::span(timing::Stage::Drain);
         let mut encoder = None;
         let result = messages.into_iter().try_for_each(|message| {
             self.apply_one(device, queue, effects, canvas, &mut encoder, message)
@@ -247,6 +249,7 @@ impl Resources {
 
     fn flush_uploads(&mut self, queue: &wgpu::Queue, encoder: &mut Option<wgpu::CommandEncoder>) {
         if let Some(encoder) = encoder.take() {
+            let _upload = timing::span(timing::Stage::Upload);
             self.belt.finish();
             queue.submit([encoder.finish()]);
             self.belt.recall();
@@ -359,6 +362,12 @@ impl Resources {
                 // Images uploaded earlier in the prefix must reach the GPU
                 // before the canvas samples them.
                 self.flush_uploads(queue, encoder);
+                let _canvas = timing::enabled().then(|| {
+                    let key = (document, id);
+                    let blank = || self.canvases.get(&key)?.last()?.blank_size();
+                    let size = self.current_size(key).or_else(blank).unwrap_or_default();
+                    timing::canvas(u64::from(id.raw()), size, stream.len() as u64)
+                });
                 self.submit_canvas(device, queue, effects, canvas, (document, id, seq), &stream)?;
                 self.watermark = seq;
                 self.enforce_budget(device, queue, canvas);
@@ -375,6 +384,8 @@ impl Resources {
             return Err(format!("invalid bitmap format or size for {key:?}").into());
         }
         validate_bitmap(device, &bitmap, glyph)?;
+        let _upload = timing::span(timing::Stage::Upload);
+        timing::count(timing::Count::UploadBytes, bitmap.pixels.len() as u64);
         let mut levels = Vec::new();
         if !bitmap.size.contains(&0) {
             let encoder =

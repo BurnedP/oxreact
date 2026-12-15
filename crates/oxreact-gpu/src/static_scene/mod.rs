@@ -372,6 +372,7 @@ impl StaticRenderer {
     /// Drop resources freed by the oldest prefix that can still be presented.
     /// The caller supplies that prefix after retiring earlier frame references.
     pub fn retire_resources(&mut self, oldest_frame: ResourceSeq) -> Result<(), Error> {
+        let _retire = crate::timing::span(crate::timing::Stage::Retire);
         self.resources
             .retire_before(&self.device, oldest_frame, self.in_flight.as_ref())
     }
@@ -641,12 +642,15 @@ impl StaticRenderer {
     /// in flight, so the next frame waits for it again.
     fn submit_frame(&mut self, encoder: wgpu::CommandEncoder) -> Result<(), Error> {
         if let Some(previous) = &self.in_flight {
+            let _wait = crate::timing::span(crate::timing::Stage::WindowWait);
             self.device.poll(wgpu::PollType::Wait {
                 submission_index: Some(previous.clone()),
                 timeout: Some(self.submission_timeout()),
             })?;
         }
+        crate::timing::gpu_wait(&self.device, crate::timing::Stage::SyncWait);
         self.in_flight = Some(self.queue.submit([encoder.finish()]));
+        crate::timing::gpu_wait(&self.device, crate::timing::Stage::WindowGpu);
         Ok(())
     }
 
@@ -846,6 +850,7 @@ impl StaticRenderer {
     }
 
     fn prepare(&mut self, frame: &CommittedFrame) -> Result<Prepared, Error> {
+        let _prepare = crate::timing::span(crate::timing::Stage::Prepare);
         self.validate_frame(frame)?;
         self.resources
             .prepare_frame(&self.device, &self.queue, &mut self.canvas, frame);

@@ -39,6 +39,9 @@ pub(crate) struct FrameSample {
     submit_ns: Option<u64>,
     /// This latch encoded a new scene, so its present shows new pixels.
     rendered: bool,
+    /// Where the render thread spent this tick (`OXREACT_RENDER_TIMING`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    split: Option<serde_json::Value>,
 }
 
 /// One input as the render thread hands it to the document. A frame whose
@@ -177,6 +180,7 @@ impl Timeline {
             encode_end_ns: None,
             submit_ns: None,
             rendered: false,
+            split: None,
         })
     }
 
@@ -199,7 +203,10 @@ impl Timeline {
     }
 
     pub fn finish_frame(&mut self, sample: Option<FrameSample>, submitted: bool) {
+        // Taken on every tick, so a tick's record never carries over.
+        let split = oxreact_gpu::timing::take();
         if let Some(mut sample) = sample {
+            sample.split = split.map(split_json);
             if self.samples.frames.len() == MAX_SAMPLES {
                 self.samples.dropped += 1;
                 return;
@@ -226,6 +233,40 @@ impl Timeline {
         }
         Ok(())
     }
+}
+
+/// A tick's render timing as JSON: stage times in microseconds, counts, and
+/// one entry per replayed canvas.
+fn split_json(split: oxreact_gpu::timing::Split) -> serde_json::Value {
+    use oxreact_gpu::timing::{Count, Stage};
+    let micros = |duration: Duration| duration.as_micros().min(u128::from(u64::MAX)) as u64;
+    let stages: serde_json::Map<_, _> = Stage::ALL
+        .iter()
+        .map(|&stage| (stage.name().into(), micros(split.stage(stage)).into()))
+        .collect();
+    let counts: serde_json::Map<_, _> = Count::ALL
+        .iter()
+        .map(|&count| (count.name().into(), split.count(count).into()))
+        .collect();
+    let canvases: Vec<_> = split
+        .canvases
+        .iter()
+        .map(|canvas| {
+            serde_json::json!({
+                "id": canvas.id,
+                "w": canvas.size[0],
+                "h": canvas.size[1],
+                "bytes": canvas.stream_bytes,
+                "images": canvas.draw_images,
+                "rasters": canvas.rasters,
+                "emptyRasters": canvas.empty_rasters,
+                "us": micros(canvas.total),
+                "velloUs": micros(canvas.vello),
+                "gpuUs": micros(canvas.vello_gpu),
+            })
+        })
+        .collect();
+    serde_json::json!({ "us": stages, "counts": counts, "canvases": canvases })
 }
 
 fn input_kind(input: &Input) -> &'static str {

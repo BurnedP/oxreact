@@ -306,6 +306,8 @@ impl Paths {
             let _pipelines = crate::StartupSpan::new("vello-paths-pipelines");
             renderer.vello_mut()?;
         }
+        crate::timing::gpu_wait(device, crate::timing::Stage::SyncWait);
+        let raster = crate::timing::span(crate::timing::Stage::Paths);
         renderer.vello_mut()?.render_to_texture(
             device,
             queue,
@@ -318,6 +320,8 @@ impl Paths {
                 antialiasing_method: vello::AaConfig::Area,
             },
         )?;
+        drop(raster);
+        crate::timing::gpu_wait(device, crate::timing::Stage::PathsGpu);
         Ok(paths)
     }
 }

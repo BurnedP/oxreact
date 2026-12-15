@@ -849,7 +849,10 @@ impl SurfacePresenter {
             self.configure(device, [width, height])?;
         }
 
-        let output = match self.surface.get_current_texture() {
+        let acquire = crate::timing::span(crate::timing::Stage::Acquire);
+        let current = self.surface.get_current_texture();
+        drop(acquire);
+        let output = match current {
             Current::Success(output) => output,
             Current::Suboptimal(output) => {
                 self.needs_configure = true;
@@ -867,7 +870,9 @@ impl SurfacePresenter {
         let target = output.texture.create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&Default::default());
         self.blitter.copy(device, &mut encoder, scene, &target);
+        crate::timing::gpu_wait(device, crate::timing::Stage::SyncWait);
         queue.submit([encoder.finish()]);
+        crate::timing::gpu_wait(device, crate::timing::Stage::PresentGpu);
         before_present();
         queue.present(output);
         Ok(true)

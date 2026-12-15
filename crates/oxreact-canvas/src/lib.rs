@@ -2,6 +2,7 @@
 //! Decode and execute document-thread Canvas 2D commands on the render device.
 
 mod hairline;
+pub mod timing;
 mod wire;
 
 use std::{
@@ -283,7 +284,10 @@ impl Renderer {
         stream: &[u8],
         inputs: &impl Inputs,
     ) -> Result<Option<wgpu::Texture>, Error> {
-        let commands = wire::decode(stream)?;
+        let commands = {
+            let _decode = timing::span(timing::Stage::Decode);
+            wire::decode(stream)?
+        };
         self.vello_mut()?;
         let mut next = context.clone();
         let mut playback = Playback {
@@ -378,6 +382,16 @@ impl Renderer {
 
     fn render(&mut self, scene: &Scene, size: [u32; 2]) -> Result<wgpu::Texture, Error> {
         let [width, height] = size;
+        if timing::enabled() {
+            let pixels = u64::from(width) * u64::from(height);
+            timing::count(timing::Count::Rasters, 1);
+            timing::count(timing::Count::RasterPixels, pixels);
+            timing::count(timing::Count::AllocBytes, pixels * 4);
+            if scene.encoding().is_empty() {
+                timing::count(timing::Count::EmptyRasters, 1);
+            }
+        }
+        let alloc = timing::span(timing::Stage::Alloc);
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("oxreact canvas bitmap"),
             size: wgpu::Extent3d {
@@ -394,6 +408,7 @@ impl Renderer {
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
+        drop(alloc);
         let Self {
             device,
             queue,
@@ -401,6 +416,8 @@ impl Renderer {
             documents,
         } = self;
         let vello = vello.as_mut().expect("a submit builds Vello first");
+        timing::gpu_wait(device, timing::Stage::SyncWait);
+        let raster = timing::span(timing::Stage::Vello);
         vello.render_to_texture(
             device,
             queue,
@@ -413,6 +430,8 @@ impl Renderer {
                 antialiasing_method: vello::AaConfig::Area,
             },
         )?;
+        drop(raster);
+        timing::gpu_wait(device, timing::Stage::VelloGpu);
         // Vello 0.12 takes a fast path for patchless scenes (such as solid
         // paths or text coverage masks) that returns an empty atlas size and
         // replaces its persistent image atlas with a 1x1 texture without
@@ -753,6 +772,7 @@ impl<I: Inputs> Playback<'_, I> {
                 self.size(),
             )
         {
+            timing::count(timing::Count::Hairlines, 1);
             return self.draw(state, |scene| {
                 scene.draw_image(image_brush(&image, ImageQuality::Low, 1.0), transform);
             });
@@ -807,16 +827,20 @@ impl<I: Inputs> Playback<'_, I> {
         if src.is_zero_area() || dst.is_zero_area() {
             return Ok(());
         }
+        timing::count(timing::Count::DrawImages, 1);
         let image = if source == Source::Canvas(self.id) {
             self.finish_batch()?;
             let Some(bitmap) = self.bitmap.clone() else {
                 return Ok(());
             };
-            self.register_bitmap(bitmap)
+            let image = self.register_bitmap(bitmap);
+            count_image_pixels(&image);
+            image
         } else if let Some(image) = self.images.get(&source) {
             image.clone()
         } else if let Some(data) = self.inputs.image(source) {
             let image = self.renderer.cached_image(self.document, source, data);
+            count_image_pixels(&image);
             self.images.insert(source, image.clone());
             image
         } else {
@@ -978,6 +1002,14 @@ fn pop_clips(scene: &mut Scene, state: &State) {
     for _ in &state.clips {
         scene.pop_layer();
     }
+}
+
+/// Count an image a replay samples once: Vello copies it into its atlas.
+fn count_image_pixels(image: &ImageData) {
+    timing::count(
+        timing::Count::ImagePixels,
+        u64::from(image.width) * u64::from(image.height),
+    );
 }
 
 fn image_brush(image: &ImageData, quality: ImageQuality, alpha: f32) -> ImageBrush<&ImageData> {

@@ -2378,6 +2378,7 @@ fn run_render(
                 .then(|| oxreact_gpu::StartupSpan::new("first-resource-drain-and-latch"));
             #[cfg(debug_assertions)]
             puffin::profile_scope!("latch and resolve properties");
+            let _latch = oxreact_gpu::timing::span(oxreact_gpu::timing::Stage::Latch);
             gpu.as_mut()
                 .unwrap()
                 .with_scene(|scene| pipeline.adopt(scene, tick, presented))
@@ -2439,7 +2440,10 @@ fn run_render(
                     (!presented).then(|| oxreact_gpu::StartupSpan::new("first-render-encode"));
                 #[cfg(debug_assertions)]
                 puffin::profile_scope!("prepare and encode scene");
-                match gpu.as_mut().unwrap().render(frame) {
+                let encode = oxreact_gpu::timing::span(oxreact_gpu::timing::Stage::Encode);
+                let result = gpu.as_mut().unwrap().render(frame);
+                drop(encode);
+                match result {
                     Ok(()) => {
                         on_screen = false;
                         encoded = true;
@@ -2475,14 +2479,17 @@ fn run_render(
             #[cfg(debug_assertions)]
             puffin::profile_scope!("blit and present");
             let compositor_paced = clock.compositor_paced();
-            match gpu.as_mut().unwrap().present(tick.viewport.device, || {
+            let present = oxreact_gpu::timing::span(oxreact_gpu::timing::Stage::Present);
+            let result = gpu.as_mut().unwrap().present(tick.viewport.device, || {
                 // AppKit's implementation is a no-op, but winit calls it
                 // synchronously on the main thread. The render thread must
                 // be able to finish even after the window event loop exits.
                 if compositor_paced && !cfg!(target_os = "macos") {
                     window.pre_present_notify();
                 }
-            }) {
+            });
+            drop(present);
+            match result {
                 Ok(submitted) => submitted,
                 Err(error) if !presented => {
                     fallback_failure = Some((FailureStage::FirstFrame, error.to_string()));

@@ -11,6 +11,8 @@ mod window;
 
 use std::{sync::mpsc, time::Duration};
 
+/// Render-thread timing (`OXREACT_RENDER_TIMING`).
+pub use oxreact_canvas::timing;
 use oxreact_paint::display_items::Frame;
 use primitives::Primitives;
 pub use scope::{OutOfMemory, is_out_of_memory};
