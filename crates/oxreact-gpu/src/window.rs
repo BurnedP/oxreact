@@ -740,6 +740,35 @@ struct SurfacePresenter {
     needs_configure: bool,
 }
 
+/// Overrides the surface present mode: `fifo` (default), `mailbox` or
+/// `immediate`.
+pub const PRESENT_MODE_ENV: &str = "OXREACT_PRESENT_MODE";
+
+/// Fifo, or the mode [`PRESENT_MODE_ENV`] names when the surface offers it.
+/// On Wayland, NVIDIA's Fifo commits wait on wp_fifo_v1 barriers that the
+/// compositor clears when it presents; the override lets a session where a
+/// barrier is never cleared (the window stops receiving frame callbacks)
+/// present without one.
+fn present_mode(value: Option<&str>, available: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    let requested = match value.map(str::trim).unwrap_or("") {
+        "" | "fifo" => return wgpu::PresentMode::Fifo,
+        "mailbox" => wgpu::PresentMode::Mailbox,
+        "immediate" => wgpu::PresentMode::Immediate,
+        other => {
+            eprintln!(
+                "oxreact-gpu: ignoring {PRESENT_MODE_ENV}={other:?}: expected fifo, mailbox or immediate"
+            );
+            return wgpu::PresentMode::Fifo;
+        }
+    };
+    if available.contains(&requested) {
+        requested
+    } else {
+        eprintln!("oxreact-gpu: the surface does not offer {requested:?}; presenting with Fifo");
+        wgpu::PresentMode::Fifo
+    }
+}
+
 impl SurfacePresenter {
     fn new(
         surface: wgpu::Surface<'static>,
@@ -765,7 +794,10 @@ impl SurfacePresenter {
                     .into(),
             );
         }
-        config.present_mode = wgpu::PresentMode::Fifo;
+        config.present_mode = present_mode(
+            std::env::var(PRESENT_MODE_ENV).ok().as_deref(),
+            &capabilities.present_modes,
+        );
         let blitter = wgpu::util::TextureBlitterBuilder::new(device, config.format)
             .sample_type(wgpu::FilterMode::Linear)
             .build();
@@ -849,6 +881,26 @@ mod tests {
         NodeId,
         render::{ResourceMessage, ResourceSeq, ResourceUpdate},
     };
+
+    #[test]
+    fn the_present_mode_is_fifo_unless_overridden_with_an_offered_mode() {
+        use wgpu::PresentMode::{Fifo, Immediate, Mailbox};
+        let offered = [Fifo, Mailbox];
+        for value in [
+            None,
+            Some(""),
+            Some("fifo"),
+            Some("vsync"),
+            Some("immediate"),
+        ] {
+            assert_eq!(present_mode(value, &offered), Fifo, "{value:?}");
+        }
+        assert_eq!(present_mode(Some("mailbox"), &offered), Mailbox);
+        assert_eq!(
+            present_mode(Some(" immediate "), &[Fifo, Immediate]),
+            Immediate
+        );
+    }
 
     #[test]
     fn windows_share_a_device_but_own_their_canvas_versions() {
