@@ -529,6 +529,14 @@ impl Resources {
         }
         self.prepare_submit(device, queue, canvas, key, stream)?;
         let mut open = self.take_open(key);
+        if let Some(deferred) = open.take_if(|d| self.overfills(d, document, stream)) {
+            // Its images would overflow Vello's atlas in one raster: this
+            // submit starts a new version over it instead.
+            self.deferred.push(Deferred {
+                open: false,
+                ..deferred
+            });
+        }
         if open.is_none() && self.deferred.iter().any(|d| d.key == key) {
             // It draws over a deferred version of its own canvas.
             deps.push(key);
@@ -670,6 +678,21 @@ impl Resources {
             deps,
         });
         Ok(())
+    }
+
+    /// Whether `deferred`'s scene plus the canvases `stream` samples would
+    /// sample more image pixels than one raster should.
+    fn overfills(&self, deferred: &Deferred, document: DocumentId, stream: &[u8]) -> bool {
+        let Some(pending) = &deferred.replay else {
+            return false;
+        };
+        let sampled: u64 = oxreact_canvas::canvas_sources(stream)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|id| self.current_size((document, id)))
+            .map(|[width, height]| u64::from(width) * u64::from(height))
+            .sum();
+        pending.image_pixels() + sampled > oxreact_canvas::RASTER_IMAGE_PIXELS
     }
 
     /// The pixels a submit to `key` draws over now.

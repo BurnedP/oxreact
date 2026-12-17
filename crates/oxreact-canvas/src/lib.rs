@@ -653,6 +653,12 @@ impl Renderer {
     }
 }
 
+/// The most image pixels one deferred raster should sample: half of Vello's
+/// largest image atlas (8192 x 8192), which leaves room for packing. Vello
+/// leaves images out of a raster whose images do not fit its atlas, so
+/// merged submits and batches stop short of this.
+pub const RASTER_IMAGE_PIXELS: u64 = 8192 * 8192 / 2;
+
 /// Where [`Renderer::play`] starts.
 #[derive(Debug)]
 pub enum Start<'a> {
@@ -692,6 +698,24 @@ impl Pending {
     /// The canvas bitmap size.
     pub fn size(&self) -> [u32; 2] {
         self.size
+    }
+
+    /// Pixels of the images the scene samples, repeats included: the most
+    /// its raster copies into Vello's image atlas.
+    pub fn image_pixels(&self) -> u64 {
+        self.batch
+            .scene
+            .encoding()
+            .resources
+            .patches
+            .iter()
+            .map(|patch| match patch {
+                vello_encoding::Patch::Image { image, .. } => {
+                    u64::from(image.width) * u64::from(image.height)
+                }
+                _ => 0,
+            })
+            .sum()
     }
 
     /// Whether [`Renderer::finish`] still has to raster the scene.

@@ -67,16 +67,26 @@ struct Batch {
     members: Vec<Deferred>,
     keys: std::collections::HashSet<CanvasKey>,
     packer: BatchPacker,
+    /// The members' image pixels, kept within one raster's share of
+    /// Vello's image atlas.
+    image_pixels: u64,
 }
 
 impl Batch {
     /// Add `deferred`'s cell if it fits and samples no member; false leaves
     /// the batch unchanged.
     fn admits(&mut self, deferred: &Deferred, size: [u32; 2]) -> bool {
-        if deferred.deps.iter().any(|key| self.keys.contains(key)) || !self.packer.add(size) {
+        let images = deferred.replay.as_ref().map_or(0, Pending::image_pixels);
+        let crowded = !self.members.is_empty()
+            && self.image_pixels + images > oxreact_canvas::RASTER_IMAGE_PIXELS;
+        if crowded
+            || deferred.deps.iter().any(|key| self.keys.contains(key))
+            || !self.packer.add(size)
+        {
             return false;
         }
         self.keys.insert(deferred.key);
+        self.image_pixels += images;
         true
     }
 }
