@@ -23,6 +23,15 @@
 //! so finishing in the order of last streams rasters each texture before any
 //! raster that reads it.
 //!
+//! A `drawImage` pins the source as it was at the call. Playback resolves
+//! the source to the version live at that submit's prefix and registers
+//! that version's own texture with Vello; no version's texture is ever
+//! drawn into again, a sealed version cannot be extended, and an image a
+//! pending scene registered stays registered until the scene finishes
+//! (`oxreact_canvas::Renderer::forget` defers it). So a canvas that draws a
+//! source, then draws it again after the source changed, in the same merged
+//! scene, shows both states.
+//!
 //! Memory. A failed GPU allocation drops Vello (see `relieve`), and with it
 //! every registration a pending scene relies on. Each deferred version keeps
 //! the streams it merged, with the prefix each replayed at, and replays them

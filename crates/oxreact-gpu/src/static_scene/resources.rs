@@ -1945,4 +1945,58 @@ mod tests {
         let pixels = gpu.read_canvas(id, prefix, None).unwrap().rgba;
         assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
     }
+
+    /// drawImage of `source` from `src` to `dst` (x, y, width, height).
+    fn draw_canvas_at(source: NodeId, src: [f64; 4], dst: [f64; 4]) -> Arc<[u8]> {
+        let mut payload = Vec::new();
+        payload.extend(1u32.to_le_bytes());
+        payload.extend(source.raw().to_le_bytes());
+        for value in src.iter().chain(&dst) {
+            payload.extend(value.to_le_bytes());
+        }
+        jcv1(&[(23, payload)])
+    }
+
+    #[test]
+    fn a_merged_canvas_keeps_each_state_of_a_source_it_drew_twice() {
+        if !gpu_tests() {
+            return;
+        }
+        let mut gpu = pollster::block_on(StaticRenderer::headless()).unwrap();
+        let (sender, updates) = oxreact_types::render::resource_channel();
+        let [source, sink] = [1, 2].map(|slot| NodeId::new(slot, 0).unwrap());
+        sender
+            .send(ResourceUpdate::ResizeCanvas {
+                id: source,
+                size: [8, 8],
+            })
+            .unwrap();
+        sender
+            .send(ResourceUpdate::ResizeCanvas {
+                id: sink,
+                size: [16, 8],
+            })
+            .unwrap();
+        let submit = |id, stream| {
+            sender
+                .send(ResourceUpdate::SubmitCanvas { id, stream })
+                .unwrap()
+        };
+        let tile = [0.0, 0.0, 8.0, 8.0];
+        // One drain, no watermark read: both submits to the sink merge into
+        // one scene that rasters after the source has changed.
+        submit(source, put_at([0, 0], [8, 8], 3));
+        submit(sink, draw_canvas_at(source, tile, tile));
+        submit(source, put_at([0, 0], [8, 8], 40));
+        submit(sink, draw_canvas_at(source, tile, [8.0, 0.0, 8.0, 8.0]));
+        let prefix = gpu.drain_resources(&updates).unwrap();
+        assert_eq!(versions(&gpu, sink), 2, "blank, and one merged version");
+        assert_eq!(versions(&gpu, source), 3, "the drawn version stays apart");
+        let pixels = gpu.read_canvas(sink, prefix, None).unwrap().rgba;
+        assert_eq!(
+            pixels,
+            halves([16, 8], 3, 40),
+            "the first draw keeps the first state"
+        );
+    }
 }
