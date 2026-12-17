@@ -87,6 +87,13 @@ const SUBDIV_LIMIT: f32 = 1.0 / 65536.0;
 const K1_THRESH: f32 = 1e-3;
 // Robust ESPC: below this value, evaluate ES rather than parallel curve
 const DIST_THRESH: f32 = 1e-3;
+// Oxreact patch, robust ESPC: the normal form is used only if its inverse gives
+// back s = 0 and s = 1 at the segment's ends to within this. espc_int has a cusp
+// at -1, where its f32 value is pi/4 plus a 3/2-power term that rounding removes;
+// on nearly straight segments x = -1 - 2 * dist_scaled * k sits on that cusp and
+// espc_int_inv_approx returned s far outside [0, 1], so the parallel curve spiked
+// past the segment's end. Such segments take the low-distance form instead.
+const INVERSE_THRESH: f32 = 1e-2;
 // Threshold for tangents to be considered near zero length
 const TANGENT_THRESH: f32 = 1e-6;
 
@@ -434,9 +441,20 @@ fn flatten_euler(
                 int0 = espc_int_approx(b);
                 let int1 = espc_int_approx(a + b);
                 integral = int1 - int0;
-                let k_peak = k0 - k1 * b / a;
-                let integrand_peak = sqrt(abs(k_peak * (k_peak * dist_scaled + 1.0)));
-                n_frac = integral * integrand_peak / a;
+                let s_start = (espc_int_inv_approx(int0) - b) / a;
+                let s_end = (espc_int_inv_approx(int1) - b) / a;
+                if abs(s_start) <= INVERSE_THRESH && abs(s_end - 1.0) <= INVERSE_THRESH {
+                    let k_peak = k0 - k1 * b / a;
+                    let integrand_peak = sqrt(abs(k_peak * (k_peak * dist_scaled + 1.0)));
+                    n_frac = integral * integrand_peak / a;
+                } else {
+                    a = k1;
+                    b = k0;
+                    int0 = pow_1_5_signed(b);
+                    integral = pow_1_5_signed(a + b) - int0;
+                    n_frac = (2. / 3.) * integral / a;
+                    robust = ESPC_ROBUST_LOW_DIST;
+                }
             }
             // Bound number of subdivisions to a reasonable number when the scale is huge.
             // This may give slightly incorrect rendering but avoids hangs.

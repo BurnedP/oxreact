@@ -304,6 +304,8 @@ fn flatten_euler(
             // TODO: tune these thresholds
             const K1_THRESH: f32 = 1e-3;
             const DIST_THRESH: f32 = 1e-3;
+            // Oxreact patch: see `INVERSE_THRESH` in flatten.wgsl.
+            const INVERSE_THRESH: f32 = 1e-2;
             let mut a = 0.0;
             let mut b = 0.0;
             let mut integral = 0.0;
@@ -328,11 +330,26 @@ fn flatten_euler(
                 int0 = espc_int_approx(b);
                 let int1 = espc_int_approx(a + b);
                 integral = int1 - int0;
-                let k_peak = k0 - k1 * b / a;
-                let integrand_peak = (k_peak * (k_peak * dist_scaled + 1.0)).abs().sqrt();
-                let scaled_int = integral * integrand_peak / a;
-                let n_frac = scaled_int;
-                (n_frac, EspcRobust::Normal)
+                // Oxreact patch: the inverse must give back s = 0 and s = 1 at the
+                // segment's ends. Near the cusp of espc_int at -1 (nearly straight
+                // segments) it does not, and s lands far outside [0, 1]; take the
+                // low-distance form there, which has no cusp offset.
+                let s_start = (espc_int_inv_approx(int0) - b) / a;
+                let s_end = (espc_int_inv_approx(int1) - b) / a;
+                if s_start.abs() <= INVERSE_THRESH && (s_end - 1.0).abs() <= INVERSE_THRESH {
+                    let k_peak = k0 - k1 * b / a;
+                    let integrand_peak = (k_peak * (k_peak * dist_scaled + 1.0)).abs().sqrt();
+                    let scaled_int = integral * integrand_peak / a;
+                    let n_frac = scaled_int;
+                    (n_frac, EspcRobust::Normal)
+                } else {
+                    let f = |x: f32| x * x.abs().sqrt();
+                    a = k1;
+                    b = k0;
+                    int0 = f(b);
+                    integral = f(a + b) - int0;
+                    ((2. / 3.) * integral / a, EspcRobust::LowDist)
+                }
             };
             let n = (n_frac * scale_multiplier).ceil().clamp(1.0, 100.0);
 
@@ -860,4 +877,155 @@ pub fn flatten(n_wg: u32, resources: &[CpuBinding<'_>]) {
         &mut bump,
         &mut lines,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both offset polylines `flatten_euler` emits for a stroke of `width`
+    /// along one cubic, in local coordinates (identity transform), with the
+    /// endpoint normals computed as in `flatten_main`.
+    fn stroke_offsets(p: [f32; 8], width: f32) -> Vec<LineSoup> {
+        let pts = CubicPoints {
+            p0: Vec2::new(p[0], p[1]),
+            p1: Vec2::new(p[2], p[3]),
+            p2: Vec2::new(p[4], p[5]),
+            p3: Vec2::new(p[6], p[7]),
+        };
+        let offset = 0.5 * width;
+        let tan_start = cubic_start_tangent(pts.p0, pts.p1, pts.p2, pts.p3);
+        let tan_end = cubic_end_tangent(pts.p0, pts.p1, pts.p2, pts.p3);
+        let n_start = offset * Vec2::new(-tan_start.y, tan_start.x).normalize();
+        let offset_tangent = offset * tan_end.normalize();
+        let n_end = Vec2::new(-offset_tangent.y, offset_tangent.x);
+        let mut lines = vec![LineSoup::default(); 1024];
+        let (mut line_ix, mut bbox) = (0, IntBbox::default());
+        for side in [1.0, -1.0] {
+            flatten_euler(
+                &pts,
+                0,
+                &Transform::identity(),
+                side * offset,
+                pts.p0 + side * n_start,
+                pts.p3 + side * n_end,
+                &mut line_ix,
+                &mut lines,
+                &mut bbox,
+            );
+        }
+        lines.truncate(line_ix);
+        lines
+    }
+
+    /// The farthest any emitted point lies outside the control polygon's
+    /// bounding box grown by half the stroke width. The exact outline never
+    /// leaves that box; the flattened one may by up to the flattening
+    /// tolerance (0.25 at scale 1, the Euler spiral fit), not more.
+    fn overshoot(p: [f32; 8], width: f32) -> f32 {
+        let xs = [p[0], p[2], p[4], p[6]];
+        let ys = [p[1], p[3], p[5], p[7]];
+        let grow = 0.5 * width;
+        let x0 = xs.iter().copied().fold(f32::MAX, f32::min) - grow;
+        let x1 = xs.iter().copied().fold(f32::MIN, f32::max) + grow;
+        let y0 = ys.iter().copied().fold(f32::MAX, f32::min) - grow;
+        let y1 = ys.iter().copied().fold(f32::MIN, f32::max) + grow;
+        stroke_offsets(p, width)
+            .iter()
+            .flat_map(|l| [l.p0, l.p1])
+            .map(|[x, y]| (x0 - x).max(x - x1).max(y0 - y).max(y - y1).max(0.0))
+            .fold(0.0, f32::max)
+    }
+
+    // Excalidraw's hand-drawn rounded rectangle "MY PICK" (1750 x 224,
+    // strokeWidth 4, seed 1823748523): the second pass of its top edge and
+    // of its bottom edge. Both are nearly straight cubics with a slight bow.
+    // Before the fix they spiked 564 and 669 units past their ends, which an
+    // element canvas clipped to short stubs at the rectangle's corners.
+    /// The flattening tolerance plus rounding.
+    const SLACK: f32 = 0.26;
+
+    const TOP_EDGE: [f32; 8] = [32., 0., 673.9, -4.78, 1315.2, -4.77, 1718., 0.];
+    const BOTTOM_EDGE: [f32; 8] = [1718., 224., 1150.86, 229.17, 583.66, 228.86, 32., 224.];
+
+    #[test]
+    fn nearly_straight_cubic_strokes_stay_near_the_curve() {
+        for edge in [TOP_EDGE, BOTTOM_EDGE] {
+            let over = overshoot(edge, 4.0);
+            assert!(over <= SLACK, "{edge:?} overshoots by {over}");
+        }
+    }
+
+    #[test]
+    fn hand_drawn_lines_never_spike() {
+        // Cubics shaped like roughjs lines: endpoints jittered by about a
+        // unit, inner control points along the chord with a small bow.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1_u64 << 24) as f32
+        };
+        let mut spikes = Vec::new();
+        for _ in 0..3000 {
+            let len = 5.0 + random() * 3000.0;
+            let bow = (random() - 0.5) * 0.02 * len;
+            let (a, b) = (0.1 + random() * 0.4, 0.5 + random() * 0.4);
+            let mut jitter = || (random() - 0.5) * 2.0;
+            let p = [0.0, 0.0, a * len, bow + jitter(), b * len, bow + jitter(), len, jitter()];
+            let width = 0.5 + random() * 12.0;
+            let over = overshoot(p, width);
+            if over > SLACK {
+                spikes.push((p, width, over));
+            }
+        }
+        assert!(spikes.is_empty(), "{} of 3000 spike, first: {:?}", spikes.len(), spikes[0]);
+    }
+
+    /// FNV-1a over the bits of every emitted line.
+    fn fingerprint(lines: &[LineSoup]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for line in lines {
+            for value in line.p0.iter().chain(&line.p1) {
+                for byte in value.to_bits().to_le_bytes() {
+                    hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+        }
+        hash
+    }
+
+    #[test]
+    fn well_conditioned_curves_flatten_exactly_as_upstream() {
+        // Fingerprints of the unpatched vello_shaders 0.12.0 output. The patch
+        // only changes segments whose inverse misses the segment's ends, so a
+        // quarter circle, an S curve, a tight loop and a hand-drawn ellipse
+        // arc keep every bit.
+        let cases: [([f32; 8], f32, usize, u64); 4] = [
+            ([0., 0., 55.23, 0., 100., 44.77, 100., 100.], 4., 23, 0x4158_b114_a8b8_42ed),
+            ([0., 0., 100., -80., 200., 80., 300., 0.], 2., 40, 0x1f4d_0c1a_5592_9f7f),
+            ([0., 0., 10., 0., 10., 10., 0., 10.], 6., 12, 0xa587_82d5_07b4_3fd2),
+            (
+                [
+                    50.538_612_297_264_436,
+                    -0.453_945_537_995_554_8,
+                    59.070_918_025_017_1,
+                    -0.685_170_714_784_678_3,
+                    70.819_008_621_204_43,
+                    2.379_987_539_158_870_3,
+                    78.300_836_448_706_19,
+                    5.500_211_981_215_372,
+                ],
+                1.,
+                6,
+                0x3f1b_6dd9_f281_3c95,
+            ),
+        ];
+        for (p, width, count, expected) in cases {
+            let lines = stroke_offsets(p, width);
+            assert_eq!(lines.len(), count, "{p:?}");
+            assert_eq!(fingerprint(&lines), expected, "{p:?} changed");
+        }
+    }
 }
