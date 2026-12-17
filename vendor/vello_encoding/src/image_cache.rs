@@ -258,10 +258,31 @@ impl ImageCache {
         self.evicted_in_resolve != 0
     }
 
+    /// Oxreact: start the atlas over, empty, at its current size. The
+    /// resolve then places every image it needs again, largest first
+    /// ([`crate::Resolver`]), instead of dropping one that the holes and
+    /// insertion order of a full atlas left no room for.
+    pub(crate) fn could_hold(&self, pixels: u64) -> bool {
+        let side = u64::try_from(self.max_size).unwrap_or(0);
+        self.atlas.size().width == self.max_size && pixels <= side * side
+    }
+
+    pub(crate) fn evict_all(&mut self) {
+        self.evicted_in_resolve += self.map.len();
+        self.map.clear();
+        self.atlas = AtlasAllocator::new(self.atlas.size());
+        self.images.clear();
+    }
+
     fn repack_to_size(&mut self, size: i32) -> bool {
         let mut atlas = AtlasAllocator::new(size2(size, size));
         let mut entries: Vec<_> = self.map.iter().collect();
-        entries.sort_by_key(|(id, _)| *id);
+        // Oxreact: largest first, which packs far tighter than insertion
+        // (id) order when a few images are much wider than the rest.
+        entries.sort_by_key(|(id, resident)| {
+            let area = u64::from(resident.image.width) * u64::from(resident.image.height);
+            (std::cmp::Reverse(area), **id)
+        });
         let mut map = HashMap::with_capacity(self.map.len());
         for (id, resident) in entries {
             let Some(alloc) =
@@ -382,6 +403,43 @@ mod tests {
             64,
             "1600 px does not fit a quarter of 32x32"
         );
+    }
+
+    #[test]
+    fn a_repack_places_the_largest_images_first() {
+        // Three 4x4 images then an 8x8 one (in id order): largest first,
+        // the 8x8 takes the corner and the small ones fill around it.
+        let mut cache = ImageCache::new_with_sizes(12, 12);
+        cache.begin_resolve();
+        let small: Vec<_> = (1..=3).map(|n| image(n, 4, 4)).collect();
+        let large = image(9, 8, 8);
+        for image in small.iter().chain([&large]) {
+            cache.map.insert(
+                image.data.id(),
+                ResidentImage {
+                    image: image.clone(),
+                    alloc_id: cache.atlas.allocate(size2(1, 1)).unwrap().id,
+                    x: 0,
+                    y: 0,
+                    dirty: false,
+                    last_used_generation: cache.generation,
+                },
+            );
+        }
+        assert!(cache.repack_to_size(12));
+        let placed = &cache.map[&large.data.id()];
+        assert_eq!((placed.x, placed.y), (0, 0), "the largest image goes first");
+    }
+
+    #[test]
+    fn evicting_everything_leaves_an_empty_atlas_of_the_same_size() {
+        let mut cache = ImageCache::new_with_sizes(16, 16);
+        cache.begin_resolve();
+        assert!(cache.get_or_insert(&image(1, 12, 12)).is_some());
+        cache.evict_all();
+        assert!(cache.map.is_empty());
+        assert_eq!(cache.atlas.size().width, 16);
+        assert!(cache.get_or_insert(&image(2, 16, 16)).is_some());
     }
 
     #[test]

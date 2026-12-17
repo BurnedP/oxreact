@@ -508,10 +508,29 @@ impl Resolver {
     }
 
     fn resolve_pending_images(&mut self) {
+        // Oxreact: before dropping an image at the maximum atlas size, start
+        // the atlas over once and place this resolve's images largest first.
+        // Only when the images could fit at all: a scene that needs more
+        // than a full atlas drops some anyway, and starting over each time
+        // would copy every image again every resolve.
+        let needed: u64 = self
+            .pending_images
+            .iter()
+            .map(|p| u64::from(p.image.width) * u64::from(p.image.height))
+            .sum();
+        let mut largest_first = false;
         'outer: loop {
             self.image_cache.restart_resolve_pass();
+            let mut order: Vec<usize> = (0..self.pending_images.len()).collect();
+            if largest_first {
+                order.sort_by_key(|&index| {
+                    let image = &self.pending_images[index].image;
+                    std::cmp::Reverse(u64::from(image.width) * u64::from(image.height))
+                });
+            }
             // Loop over the images, attempting to allocate them all into the atlas.
-            for pending_image in &mut self.pending_images {
+            for index in order {
+                let pending_image = &mut self.pending_images[index];
                 pending_image.xy = loop {
                     if let Some(xy) = self.image_cache.get_or_insert(&pending_image.image) {
                         break Some(xy);
@@ -525,13 +544,20 @@ impl Resolver {
                     if self.image_cache.bump_size() {
                         // We were able to increase the atlas size. Restart the outer loop.
                         continue 'outer;
-                    } else {
-                        // If the atlas is already maximum size, there's nothing we can do. Set
-                        // the xy field to None so this image isn't rendered and then carry on--
-                        // other images might still fit.
-                        crate::count_dropped_image();
-                        break None;
                     }
+                    if !largest_first
+                        && self.image_cache.can_fit_image(&pending_image.image)
+                        && self.image_cache.could_hold(needed)
+                    {
+                        largest_first = true;
+                        self.image_cache.evict_all();
+                        continue 'outer;
+                    }
+                    // If the atlas is already maximum size, there's nothing we can do. Set
+                    // the xy field to None so this image isn't rendered and then carry on--
+                    // other images might still fit.
+                    crate::count_dropped_image();
+                    break None;
                 };
             }
             // If we made it here, we've either successfully allocated all images or we reached

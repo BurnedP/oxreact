@@ -25,3 +25,11 @@ Oxreact patches it in through `[patch.crates-io]` in the root `Cargo.toml`.
 - At the maximum size, an image that does not fit after the one eviction
   pass gets one repack of the atlas at the same size per resolve (to
   close the holes evictions leave) before it is dropped.
+- Repacks place images largest first (area, then id), not in id order:
+  a few images much wider than the rest (Excalidraw element canvases at
+  device scale 2, 7211x2326) left no band wide enough in an atlas that was
+  only 15 % full, and were dropped.
+- Before an image is dropped at the maximum size, when the resolve's images
+  would fit an empty atlas, the atlas starts over once per resolve and the
+  resolve places its images again, largest first
+  (`ImageCache::evict_all`, `Resolver::resolve_pending_images`).
