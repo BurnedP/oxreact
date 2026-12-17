@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Decode and execute document-thread Canvas 2D commands on the render device.
 
+mod batch;
 mod hairline;
 mod reads;
 pub mod timing;
@@ -23,6 +24,7 @@ use vello::{
     },
 };
 
+pub use batch::{BATCH_SIDE, BatchPacker};
 pub use reads::reads_canvas_pixels;
 use wire::{Command, Draw, Run};
 
@@ -660,6 +662,11 @@ impl Pending {
         self.target
             .as_ref()
             .or(self.bitmap.as_ref().filter(|_| self.changed))
+    }
+
+    /// The canvas bitmap size.
+    pub fn size(&self) -> [u32; 2] {
+        self.size
     }
 
     /// Whether [`Renderer::finish`] still has to raster the scene.

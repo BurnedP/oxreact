@@ -32,7 +32,7 @@
 
 use std::sync::Arc;
 
-use oxreact_canvas::{Pending, Start, Target};
+use oxreact_canvas::{BatchPacker, Pending, Start, Target};
 use oxreact_types::render::ResourceSeq;
 
 use super::super::{canvas_memory::CanvasKey, effects::Effects};
@@ -55,6 +55,30 @@ pub(in crate::static_scene) struct Deferred {
     /// The scene so far, or `None` after Vello was dropped.
     pub(super) replay: Option<Pending>,
     pub(super) chain: Chain,
+    /// Canvases with deferred versions this one samples or draws over: it
+    /// rasters after them, never in the same batch.
+    pub(super) deps: Vec<CanvasKey>,
+}
+
+/// Deferred rasters that share one Vello render: none samples another, and
+/// their cells fit one scratch texture.
+#[derive(Default)]
+struct Batch {
+    members: Vec<Deferred>,
+    keys: std::collections::HashSet<CanvasKey>,
+    packer: BatchPacker,
+}
+
+impl Batch {
+    /// Add `deferred`'s cell if it fits and samples no member; false leaves
+    /// the batch unchanged.
+    fn admits(&mut self, deferred: &Deferred, size: [u32; 2]) -> bool {
+        if deferred.deps.iter().any(|key| self.keys.contains(key)) || !self.packer.add(size) {
+            return false;
+        }
+        self.keys.insert(deferred.key);
+        true
+    }
 }
 
 /// What a deferred version replays from after Vello was dropped.
@@ -149,12 +173,95 @@ impl Resources {
         let mut queued = std::mem::take(&mut self.deferred);
         queued.sort_by_key(|d| d.last);
         let mut first_error = None;
-        for deferred in queued {
-            if let Err(error) = self.finish_deferred(device, queue, effects, canvas, deferred) {
+        let mut note = |result: Result<(), Error>| {
+            if let Err(error) = result {
                 first_error.get_or_insert(error);
             }
+        };
+        let mut batch = Batch::default();
+        for deferred in queued {
+            let size = deferred
+                .replay
+                .as_ref()
+                .filter(|pending| !pending.is_stale(canvas) && pending.needs_raster())
+                .map(Pending::size)
+                .filter(|&size| BatchPacker::accepts(size));
+            let Some(size) = size else {
+                note(self.finish_batch(device, queue, effects, canvas, std::mem::take(&mut batch)));
+                note(self.finish_deferred(device, queue, effects, canvas, deferred));
+                continue;
+            };
+            if !batch.admits(&deferred, size) {
+                note(self.finish_batch(device, queue, effects, canvas, std::mem::take(&mut batch)));
+                if !batch.admits(&deferred, size) {
+                    note(self.finish_deferred(device, queue, effects, canvas, deferred));
+                    continue;
+                }
+            }
+            batch.members.push(deferred);
         }
+        note(self.finish_batch(device, queue, effects, canvas, batch));
         first_error.map_or(Ok(()), Err)
+    }
+
+    /// Finish a batch's rasters with one Vello render.
+    fn finish_batch(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        effects: &Effects,
+        canvas: &mut oxreact_canvas::Renderer,
+        batch: Batch,
+    ) -> Result<(), Error> {
+        let mut members = batch.members;
+        if members.len() <= 1 {
+            return members.pop().map_or(Ok(()), |deferred| {
+                self.finish_deferred(device, queue, effects, canvas, deferred)
+            });
+        }
+        let textures: Vec<_> = members
+            .iter()
+            .map(|d| self.deferred_texture(d.key, d.born))
+            .collect();
+        let pendings: Vec<_> = members
+            .iter_mut()
+            .map(|d| d.replay.take().expect("a batched raster has a live scene"))
+            .collect();
+        let _record = timing::enabled().then(|| timing::canvas(0, [0, 0], 0));
+        let (result, failure) = scope::scoped(device, || canvas.finish_many(pendings));
+        match scope::Next::after(failure, false) {
+            scope::Next::Done => {
+                let filled = result?;
+                for ((deferred, texture), filled) in members.iter().zip(textures).zip(filled) {
+                    if let (Some(texture), Some(filled)) = (texture, filled)
+                        && filled != texture
+                    {
+                        copy_bitmap(device, queue, &filled, &texture);
+                    }
+                    self.set_deferred_flag(deferred.key, deferred.born, false);
+                }
+                Ok(())
+            }
+            scope::Next::Retry(_) | scope::Next::GiveUp(_) => {
+                // The scenes went with Vello: each member replays alone.
+                self.relieve(device, queue, canvas, None);
+                let mut first_error = None;
+                for deferred in members {
+                    if let Err(error) =
+                        self.finish_deferred(device, queue, effects, canvas, deferred)
+                    {
+                        first_error.get_or_insert(error);
+                    }
+                }
+                first_error.map_or(Ok(()), Err)
+            }
+            scope::Next::Fail(failure) => {
+                for deferred in &members {
+                    self.set_deferred_flag(deferred.key, deferred.born, false);
+                }
+                Err(failure.into_error())
+            }
+        }
     }
 
     fn finish_deferred(

@@ -514,10 +514,13 @@ impl Resources {
         let (document, id, seq) = owner;
         let key = (document, id);
         // A canvas this stream samples keeps the pixels it has now: later
-        // submits to it start a new version.
+        // submits to it start a new version, and this one rasters after it.
+        let mut deps = Vec::new();
         for source in oxreact_canvas::canvas_sources(stream)? {
-            if source != id {
-                self.seal((document, source));
+            let source = (document, source);
+            if source != key && self.deferred.iter().any(|d| d.key == source) {
+                self.seal(source);
+                deps.push(source);
             }
         }
         let before = self.canvas_states.get(&key).cloned().unwrap_or_default();
@@ -526,6 +529,10 @@ impl Resources {
         }
         self.prepare_submit(device, queue, canvas, key, stream)?;
         let mut open = self.take_open(key);
+        if open.is_none() && self.deferred.iter().any(|d| d.key == key) {
+            // It draws over a deferred version of its own canvas.
+            deps.push(key);
+        }
         let prefix = self.watermark;
         let base = self.base_of(key);
         let mut retried = false;
@@ -555,7 +562,7 @@ impl Resources {
                         context: before,
                         streams: vec![(prefix, stream.clone())],
                     };
-                    return self.keep_submit(canvas, owner, open, pending, chain);
+                    return self.keep_submit(canvas, owner, open, pending, (chain, deps));
                 }
                 Next::Fail(failure) => {
                     if let Ok(Some(pending)) = result {
@@ -612,7 +619,7 @@ impl Resources {
         (document, id, seq): (DocumentId, NodeId, ResourceSeq),
         open: Option<Deferred>,
         pending: Option<oxreact_canvas::Pending>,
-        chain: Chain,
+        (chain, deps): (Chain, Vec<CanvasKey>),
     ) -> Result<(), Error> {
         let key = (document, id);
         let Some(pending) = pending else {
@@ -626,6 +633,7 @@ impl Resources {
             deferred.replay = Some(pending);
             deferred.last = seq;
             deferred.chain.streams.extend(chain.streams);
+            deferred.deps.extend(deps);
             self.deferred.push(deferred);
             return Ok(());
         }
@@ -649,6 +657,7 @@ impl Resources {
             open: true,
             replay: Some(pending),
             chain,
+            deps,
         });
         Ok(())
     }
@@ -1655,5 +1664,108 @@ mod tests {
             gpu.read_canvas(copy, prefix, None).unwrap().rgba,
             halves(size, 3, 40)
         );
+    }
+
+    /// An anti-aliased fill of fractional rectangles in `color`.
+    fn fill_rects(color: [u8; 4], rects: &[[f64; 4]]) -> Arc<[u8]> {
+        let mut paint = 1u32.to_le_bytes().to_vec();
+        paint.extend(0u32.to_le_bytes());
+        paint.extend(color);
+        let mut records = vec![(20, paint), (18, 1u32.to_le_bytes().to_vec())];
+        for rect in rects {
+            records.push((14, rect.iter().flat_map(|v| v.to_le_bytes()).collect()));
+        }
+        jcv1(&records)
+    }
+
+    #[test]
+    fn batched_rasters_match_rasters_alone() {
+        if !gpu_tests() {
+            return;
+        }
+        let mut gpu = pollster::block_on(StaticRenderer::headless()).unwrap();
+        let (sender, updates) = oxreact_types::render::resource_channel();
+        let shapes = |seed: f64| {
+            fill_rects(
+                [30, 120, 200, 180],
+                &[
+                    [0.3 + seed, 0.7, 10.6, 5.2],
+                    [3.25, 2.5 + seed, 17.75, 9.125],
+                ],
+            )
+        };
+        let size = [21, 13];
+        let alone: Vec<_> = (0..3)
+            .map(|index| {
+                let id = NodeId::new(100 + index, 0).unwrap();
+                sender
+                    .send(ResourceUpdate::ResizeCanvas { id, size })
+                    .unwrap();
+                sender
+                    .send(ResourceUpdate::SubmitCanvas {
+                        id,
+                        stream: shapes(f64::from(index) * 0.37),
+                    })
+                    .unwrap();
+                let prefix = gpu.drain_resources(&updates).unwrap();
+                gpu.read_canvas(id, prefix, None).unwrap().rgba
+            })
+            .collect();
+        // Many canvases in one drain, of mixed sizes, with one that samples
+        // two of them and so rasters in a later batch.
+        let ids: Vec<_> = (0..40)
+            .map(|slot| NodeId::new(slot + 1, 0).unwrap())
+            .collect();
+        for (index, &id) in ids.iter().enumerate() {
+            let size = if index % 3 == 0 {
+                size
+            } else {
+                [5 + index as u32 * 7, 9]
+            };
+            sender
+                .send(ResourceUpdate::ResizeCanvas { id, size })
+                .unwrap();
+            let stream = if index % 3 == 0 {
+                shapes(f64::from(index as u32 / 3 % 3) * 0.37)
+            } else {
+                put_at([0, 0], size, index as u8)
+            };
+            sender
+                .send(ResourceUpdate::SubmitCanvas { id, stream })
+                .unwrap();
+        }
+        let copy = NodeId::new(90, 0).unwrap();
+        sender
+            .send(ResourceUpdate::ResizeCanvas {
+                id: copy,
+                size: [12, 9],
+            })
+            .unwrap();
+        sender
+            .send(ResourceUpdate::SubmitCanvas {
+                id: copy,
+                stream: draw_canvas(ids[1], [12, 9]),
+            })
+            .unwrap();
+        let prefix = gpu.drain_resources(&updates).unwrap();
+        for (index, &id) in ids.iter().enumerate() {
+            let pixels = gpu.read_canvas(id, prefix, None).unwrap().rgba;
+            if index % 3 == 0 {
+                assert_eq!(pixels, alone[index / 3 % 3], "canvas {index}");
+            } else {
+                let size = [5 + index as u32 * 7, 9];
+                let expected: Vec<u8> = (0..size[1])
+                    .flat_map(|y| (0..size[0]).map(move |x| [x, y]))
+                    .flat_map(|xy| put_pixel([0, 0], xy, index as u8))
+                    .collect();
+                assert_eq!(pixels, expected, "canvas {index}");
+            }
+        }
+        let copied = gpu.read_canvas(copy, prefix, None).unwrap().rgba;
+        let expected: Vec<u8> = (0..9)
+            .flat_map(|y| (0..12).map(move |x| [x, y]))
+            .flat_map(|xy| put_pixel([0, 0], xy, 1))
+            .collect();
+        assert_eq!(copied, expected);
     }
 }
