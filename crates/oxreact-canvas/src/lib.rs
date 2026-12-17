@@ -26,7 +26,7 @@ use vello::{
 };
 
 pub use batch::{BATCH_SIDE, BatchPacker};
-pub use reads::reads_canvas_pixels;
+pub use reads::{reads_canvas_pixels, stream_image_pixels};
 pub use text::Colorize;
 use text::TextMask;
 use wire::{Command, Draw, Run};

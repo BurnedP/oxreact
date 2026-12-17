@@ -289,11 +289,34 @@ impl Resources {
             )
             .into());
         }
-        if boundary || matches!(update, ResourceUpdate::RetireDocument) {
+        let flushed = if boundary || matches!(update, ResourceUpdate::RetireDocument) {
             // A frame or readback may name the prefix before this message.
             self.flush_uploads(queue, encoder);
-            self.flush_deferred(device, queue, effects, canvas)?;
-        }
+            self.flush_deferred(device, queue, effects, canvas)
+        } else {
+            Ok(())
+        };
+        // A failed flush still applies the message, so the queue has no gap.
+        let applied = self.apply_update(
+            device,
+            queue,
+            effects,
+            canvas,
+            encoder,
+            (document, seq, update),
+        );
+        applied.and(flushed)
+    }
+
+    fn apply_update(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        effects: &Effects,
+        canvas: &mut oxreact_canvas::Renderer,
+        encoder: &mut Option<wgpu::CommandEncoder>,
+        (document, seq, update): (DocumentId, ResourceSeq, ResourceUpdate),
+    ) -> Result<(), Error> {
         let (key, bitmap, bearing) = match update {
             ResourceUpdate::RetireDocument => {
                 for ((owner, _), resource) in &mut self.entries {
@@ -683,16 +706,20 @@ impl Resources {
     /// Whether `deferred`'s scene plus the canvases `stream` samples would
     /// sample more image pixels than one raster should.
     fn overfills(&self, deferred: &Deferred, document: DocumentId, stream: &[u8]) -> bool {
+        // A scene Vello dropped cannot be measured: start a new version.
         let Some(pending) = &deferred.replay else {
-            return false;
+            return true;
         };
-        let sampled: u64 = oxreact_canvas::canvas_sources(stream)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|id| self.current_size((document, id)))
-            .map(|[width, height]| u64::from(width) * u64::from(height))
-            .sum();
-        pending.image_pixels() + sampled > oxreact_canvas::RASTER_IMAGE_PIXELS
+        let source_size = |source| match source {
+            oxreact_canvas::Source::Canvas(id) => self.current_size((document, id)),
+            oxreact_canvas::Source::Decoded(id) => {
+                let key = (document, ResourceKey::Image(ImageKey(u64::from(id))));
+                let level = self.entries.get(&key)?.levels.first()?;
+                Some([level.rect[2], level.rect[3]])
+            }
+        };
+        let added = oxreact_canvas::stream_image_pixels(stream, pending.size(), source_size);
+        pending.image_pixels() + added > oxreact_canvas::RASTER_IMAGE_PIXELS
     }
 
     /// The pixels a submit to `key` draws over now.
@@ -1872,5 +1899,50 @@ mod tests {
                 "canvas {index}: {diffs:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_merge_stops_before_its_images_would_overflow_one_raster() {
+        if !gpu_tests() {
+            return;
+        }
+        let mut gpu = pollster::block_on(StaticRenderer::headless()).unwrap();
+        let (sender, updates) = oxreact_types::render::resource_channel();
+        sender
+            .send(ResourceUpdate::PutFont {
+                id: FontInstanceId(1),
+                bytes: Arc::from(include_bytes!(
+                    "../../../../tests/reftests/cases/r1/_assets/fonts/LiberationMono-Regular.ttf"
+                ).as_slice()),
+                index: 0,
+                size_bits: 36.0f32.to_bits(),
+                coords: Arc::new([]),
+            })
+            .unwrap();
+        // Each glyph run adds a full-canvas coloured mask: 3.1 Mpx here, so
+        // ten merge and the eleventh would pass half an 8192x8192 atlas.
+        let id = NodeId::new(1, 0).unwrap();
+        sender
+            .send(ResourceUpdate::ResizeCanvas {
+                id,
+                size: [2048, 1536],
+            })
+            .unwrap();
+        for _ in 0..12 {
+            sender
+                .send(ResourceUpdate::SubmitCanvas {
+                    id,
+                    stream: shaped_draw(0),
+                })
+                .unwrap();
+        }
+        let prefix = gpu.drain_resources(&updates).unwrap();
+        assert_eq!(
+            versions(&gpu, id),
+            3,
+            "blank, ten merged submits, the last two"
+        );
+        let pixels = gpu.read_canvas(id, prefix, None).unwrap().rgba;
+        assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
     }
 }

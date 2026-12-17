@@ -242,7 +242,15 @@ impl Resources {
         let (result, failure) = scope::scoped(device, || canvas.finish_many(pendings, &colorizer));
         match scope::Next::after(failure, false) {
             scope::Next::Done => {
-                let filled = result?;
+                let filled = match result {
+                    Ok(filled) => filled,
+                    Err(error) => {
+                        for deferred in &members {
+                            self.set_deferred_flag(deferred.key, deferred.born, false);
+                        }
+                        return Err(error);
+                    }
+                };
                 for ((deferred, texture), filled) in members.iter().zip(textures).zip(filled) {
                     if let (Some(texture), Some(filled)) = (texture, filled)
                         && filled != texture
@@ -317,11 +325,12 @@ impl Resources {
             };
             match scope::Next::after(failure, retried) {
                 scope::Next::Done => {
+                    // Done with its raster either way: never left marked.
+                    self.set_deferred_flag(key, deferred.born, false);
                     let filled = result?;
                     if let Some(filled) = filled.filter(|filled| *filled != texture) {
                         copy_bitmap(device, queue, &filled, &texture);
                     }
-                    self.set_deferred_flag(key, deferred.born, false);
                     return Ok(());
                 }
                 scope::Next::Retry(_) => {

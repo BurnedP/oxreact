@@ -37,6 +37,31 @@ pub fn reads_canvas_pixels(context: &Context, id: NodeId, stream: &[u8]) -> Resu
     Ok(false)
 }
 
+/// An upper bound of the image pixels replaying `stream` on a canvas of
+/// `size` adds to its scene: each `drawImage` source at `source_size`
+/// (repeats counted), each glyph run as a full-canvas coloured mask, each
+/// `putImageData` at its size. Undecodable streams count as zero; their
+/// submit fails anyway.
+pub fn stream_image_pixels(
+    stream: &[u8],
+    size: [u32; 2],
+    source_size: impl Fn(Source) -> Option<[u32; 2]>,
+) -> u64 {
+    let area = |[width, height]: [u32; 2]| u64::from(width) * u64::from(height);
+    let Ok(commands) = crate::wire::decode(stream) else {
+        return 0;
+    };
+    commands
+        .iter()
+        .map(|command| match command {
+            Command::Image(source, ..) => source_size(*source).map_or(0, area),
+            Command::Text(..) => area(size),
+            Command::Pixels(_, pixels, _) => area(*pixels),
+            _ => 0,
+        })
+        .sum()
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -101,6 +126,20 @@ mod tests {
             draw_canvas(other)
         ]));
         assert!(reads(&[save, invert(1.0), draw_canvas(other), restore]));
+    }
+
+    #[test]
+    fn image_pixels_count_every_drawn_source_and_skip_unknown_ones() {
+        let [own, other, unknown] = [1, 2, 3].map(|slot| NodeId::new(slot, 0).unwrap());
+        let records = [draw_canvas(other), draw_canvas(other), draw_canvas(unknown)];
+        let sizes = |source| match source {
+            Source::Canvas(id) if id == other => Some([10, 20]),
+            _ => None,
+        };
+        assert_eq!(stream_image_pixels(&stream(&records), [64, 64], sizes), 400);
+        assert_eq!(stream_image_pixels(&stream(&[]), [64, 64], sizes), 0);
+        assert_eq!(stream_image_pixels(b"JCV1", [64, 64], sizes), 0);
+        let _ = own;
     }
 
     #[test]
