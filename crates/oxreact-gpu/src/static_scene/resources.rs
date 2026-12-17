@@ -562,7 +562,15 @@ impl Resources {
                         context: before,
                         streams: vec![(prefix, stream.clone())],
                     };
-                    return self.keep_submit(canvas, owner, open, pending, (chain, deps));
+                    let colorizer = deferred::Colorizer { device, effects };
+                    return self.keep_submit(
+                        canvas,
+                        owner,
+                        open,
+                        pending,
+                        (chain, deps),
+                        &colorizer,
+                    );
                 }
                 Next::Fail(failure) => {
                     if let Ok(Some(pending)) = result {
@@ -620,6 +628,7 @@ impl Resources {
         open: Option<Deferred>,
         pending: Option<oxreact_canvas::Pending>,
         (chain, deps): (Chain, Vec<CanvasKey>),
+        colorize: &dyn oxreact_canvas::Colorize,
     ) -> Result<(), Error> {
         let key = (document, id);
         let Some(pending) = pending else {
@@ -639,7 +648,8 @@ impl Resources {
         }
         if !pending.needs_raster() {
             // A state-only submit, or one whose pixels are already final.
-            if let Some(texture) = canvas.finish(pending)? {
+            // No raster left, so no glyph mask either.
+            if let Some(texture) = canvas.finish(pending, colorize)? {
                 self.add_canvas_version(canvas, document, id, seq, Some(texture));
             }
             return Ok(());
@@ -1028,7 +1038,24 @@ impl CanvasInputs<'_> {
     }
 }
 
+impl oxreact_canvas::Colorize for CanvasInputs<'_> {
+    fn colorize_into(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        mask: &wgpu::Texture,
+        color: [f32; 4],
+        target: &wgpu::Texture,
+    ) {
+        self.effects
+            .canvas_text_coverage_into(self.device, encoder, mask, color, target);
+    }
+}
+
 impl oxreact_canvas::Inputs for CanvasInputs<'_> {
+    fn text_target(&self, size: [u32; 2]) -> wgpu::Texture {
+        Effects::canvas_text_target(self.device, size)
+    }
+
     fn font(&self, id: FontInstanceId) -> Option<oxreact_canvas::Font> {
         self.fonts.get(&(self.document, id)).cloned()
     }
@@ -1767,5 +1794,61 @@ mod tests {
             .flat_map(|xy| put_pixel([0, 0], xy, 1))
             .collect();
         assert_eq!(copied, expected);
+    }
+
+    #[test]
+    fn batched_glyph_masks_match_a_canvas_drawn_alone() {
+        if !gpu_tests() {
+            return;
+        }
+        let mut gpu = pollster::block_on(StaticRenderer::headless()).unwrap();
+        let (sender, updates) = oxreact_types::render::resource_channel();
+        sender
+            .send(ResourceUpdate::PutFont {
+                id: FontInstanceId(1),
+                bytes: Arc::from(include_bytes!(
+                    "../../../../tests/reftests/cases/r1/_assets/fonts/LiberationMono-Regular.ttf"
+                ).as_slice()),
+                index: 0,
+                size_bits: 36.0f32.to_bits(),
+                coords: Arc::new([]),
+            })
+            .unwrap();
+        let draw = |gpu: &mut StaticRenderer, ids: &[NodeId]| {
+            for &id in ids {
+                sender
+                    .send(ResourceUpdate::ResizeCanvas { id, size: [40, 40] })
+                    .unwrap();
+                for mode in [0, 1] {
+                    sender
+                        .send(ResourceUpdate::SubmitCanvas {
+                            id,
+                            stream: shaped_draw(mode),
+                        })
+                        .unwrap();
+                }
+            }
+            let prefix = gpu.drain_resources(&updates).unwrap();
+            ids.iter()
+                .map(|&id| gpu.read_canvas(id, prefix, None).unwrap().rgba)
+                .collect::<Vec<_>>()
+        };
+        let alone = draw(&mut gpu, &[NodeId::new(1, 0).unwrap()]).remove(0);
+        assert!(alone.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+        let ids: Vec<_> = (2..30).map(|slot| NodeId::new(slot, 0).unwrap()).collect();
+        // A cell's offset changes f32 rounding of glyph outlines, which can
+        // move an edge pixel's coverage by one 8-bit level, never more.
+        for (index, pixels) in draw(&mut gpu, &ids).iter().enumerate() {
+            let diffs: Vec<_> = pixels
+                .iter()
+                .zip(&alone)
+                .filter(|(a, b)| a != b)
+                .map(|(a, b)| a.abs_diff(*b))
+                .collect();
+            assert!(
+                diffs.iter().all(|&d| d <= 1) && diffs.len() * 100 <= alone.len(),
+                "canvas {index}: {diffs:?}"
+            );
+        }
     }
 }

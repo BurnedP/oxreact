@@ -282,6 +282,41 @@ impl Effects {
         target.texture
     }
 
+    /// The texture [`Effects::canvas_text_coverage_into`] fills.
+    pub fn canvas_text_target(device: &wgpu::Device, size: [u32; 2]) -> wgpu::Texture {
+        Target::new(device, size).texture
+    }
+
+    /// The solid-colour pass of [`Effects::canvas_text_coverage`], encoded
+    /// into `encoder` and drawn into `target`, which is the mask's size.
+    pub fn canvas_text_coverage_into(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        mask: &wgpu::Texture,
+        color: [f32; 4],
+        target: &wgpu::Texture,
+    ) {
+        let coverage = mask.create_view(&Default::default());
+        let target = Target {
+            view: target.create_view(&Default::default()),
+            texture: target.clone(),
+        };
+        let params = Params {
+            options: [8, 0, 0, 0],
+            color,
+            ..Params::zeroed()
+        };
+        self.draw(
+            device,
+            encoder,
+            &target,
+            [&coverage, &coverage, &coverage],
+            params,
+            false,
+        );
+    }
+
     pub fn canvas_filter(
         &self,
         device: &wgpu::Device,

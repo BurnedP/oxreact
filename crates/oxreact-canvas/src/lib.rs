@@ -4,6 +4,7 @@
 mod batch;
 mod hairline;
 mod reads;
+mod text;
 pub mod timing;
 mod wire;
 
@@ -26,6 +27,8 @@ use vello::{
 
 pub use batch::{BATCH_SIDE, BatchPacker};
 pub use reads::reads_canvas_pixels;
+pub use text::Colorize;
+use text::TextMask;
 use wire::{Command, Draw, Run};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -88,7 +91,7 @@ pub enum TextPaint {
     Texture(wgpu::Texture),
 }
 
-pub trait Inputs {
+pub trait Inputs: Colorize {
     fn image(&self, source: Source) -> Option<Image>;
 
     fn font(&self, id: FontInstanceId) -> Option<Font>;
@@ -96,6 +99,9 @@ pub trait Inputs {
     /// Apply the document renderer's grayscale coverage transfer to an
     /// isolated glyph mask, using the text paint's sRGB color per pixel.
     fn colorize_text(&self, mask: wgpu::Texture, paint: TextPaint) -> wgpu::Texture;
+
+    /// A texture for a later [`Colorize::colorize_into`] of `size`.
+    fn text_target(&self, size: [u32; 2]) -> wgpu::Texture;
 
     /// Filter an isolated drawing operation in bitmap coordinates. Texture
     /// input and output have straight RGBA8 alpha, as used by Vello.
@@ -333,7 +339,7 @@ impl Renderer {
         inputs: &impl Inputs,
     ) -> Result<Option<wgpu::Texture>, Error> {
         let pending = self.play(document, id, context, Start::Fresh(target), stream, inputs)?;
-        self.finish(pending)
+        self.finish(pending, inputs)
     }
 
     /// Replay the stream but leave its last raster for [`Renderer::finish`].
@@ -385,7 +391,7 @@ impl Renderer {
         stream: &[u8],
         inputs: &impl Inputs,
     ) -> Result<Pending, Error> {
-        let (bitmap, size, batch, overrides, changed, target) = match start {
+        let (bitmap, size, batch, overrides, changed, target, masks) = match start {
             Start::Fresh(target) => {
                 let (bitmap, size) = match target {
                     Target::Bitmap(bitmap) => {
@@ -393,7 +399,15 @@ impl Renderer {
                     }
                     Target::Blank(size) => (None, size),
                 };
-                (bitmap, size, SceneBatch::default(), Vec::new(), false, None)
+                (
+                    bitmap,
+                    size,
+                    SceneBatch::default(),
+                    Vec::new(),
+                    false,
+                    None,
+                    Vec::new(),
+                )
             }
             Start::Continue(pending) => {
                 let Pending {
@@ -403,9 +417,10 @@ impl Renderer {
                     overrides,
                     changed,
                     target,
+                    masks,
                     ..
                 } = *pending;
-                (bitmap, size, batch, overrides, changed, target)
+                (bitmap, size, batch, overrides, changed, target, masks)
             }
         };
         // From here the playback owns the overrides: dropping it on an
@@ -422,6 +437,7 @@ impl Renderer {
             images: HashMap::new(),
             changed,
             target,
+            masks,
         };
         let commands = {
             let _decode = timing::span(timing::Stage::Decode);
@@ -437,11 +453,17 @@ impl Renderer {
 
     /// Run a pending replay's last raster. Returns the canvas's new bitmap,
     /// or none when the replays changed no pixels.
-    pub fn finish(&mut self, pending: Pending) -> Result<Option<wgpu::Texture>, Error> {
+    pub fn finish(
+        &mut self,
+        mut pending: Pending,
+        colorize: &dyn Colorize,
+    ) -> Result<Option<wgpu::Texture>, Error> {
         if pending.generation != self.generation {
             return Err("a pending canvas replay outlived its Vello renderer".into());
         }
+        let settled = self.settle(std::mem::take(&mut pending.masks), colorize);
         let result = match (&pending.target, pending.batch.pending) {
+            _ if settled.is_err() => settled,
             (Some(target), true) => self.raster(&pending.batch.scene, pending.size, target),
             _ => Ok(()),
         };
@@ -652,6 +674,8 @@ pub struct Pending {
     changed: bool,
     /// The texture the last raster fills; set when the scene has work.
     target: Option<wgpu::Texture>,
+    /// Glyph masks the scene samples, rastered before it.
+    masks: Vec<TextMask>,
     generation: u64,
 }
 
@@ -833,6 +857,8 @@ struct Playback<'a, I> {
     changed: bool,
     /// The texture a continued [`Pending`] already allocated for its raster.
     target: Option<wgpu::Texture>,
+    /// Glyph masks recorded but not rastered yet.
+    masks: Vec<TextMask>,
 }
 
 impl<I: Inputs> Playback<'_, I> {
@@ -850,6 +876,7 @@ impl<I: Inputs> Playback<'_, I> {
             overrides: std::mem::take(&mut self.overrides),
             changed: self.changed,
             target: self.target.take(),
+            masks: std::mem::take(&mut self.masks),
             generation: self.renderer.generation,
         })
     }
@@ -975,8 +1002,16 @@ impl<I: Inputs> Playback<'_, I> {
             .begin(|| register_override(renderer, overrides, bitmap.clone()));
     }
 
+    /// Raster the glyph masks recorded so far, before a raster that may
+    /// sample them.
+    fn settle_masks(&mut self) -> Result<(), Error> {
+        let masks = std::mem::take(&mut self.masks);
+        self.renderer.settle(masks, self.inputs)
+    }
+
     fn finish_batch(&mut self) -> Result<(), Error> {
         if self.batch.pending {
+            self.settle_masks()?;
             self.bitmap = Some(match self.target.take() {
                 Some(target) => {
                     self.renderer
@@ -1007,6 +1042,7 @@ impl<I: Inputs> Playback<'_, I> {
             // resulting bitmap is clipped and composited as one draw below.
             let mut isolated = Scene::new();
             operation(&mut isolated);
+            self.settle_masks()?;
             let pixels = self.renderer.render(&isolated, self.size())?;
             let filtered = self.inputs.filter(pixels, &state.filters);
             let image = self.register_bitmap(filtered);
@@ -1170,6 +1206,24 @@ impl<I: Inputs> Playback<'_, I> {
             let mut coverage = Scene::new();
             let white = Brush::Solid(Color::WHITE);
             draw_glyphs(&mut coverage, state, stroke, &white, 1.0, group);
+            if let Brush::Solid(color) = brush {
+                // Rastered with the canvas (`text.rs`).
+                let size = self.size();
+                let output = self.inputs.text_target(size);
+                self.masks.push(TextMask {
+                    scene: coverage,
+                    size,
+                    mask: self.renderer.allocate(size),
+                    color: color.multiply_alpha(state.alpha).components,
+                    output: output.clone(),
+                });
+                let image = self.register_bitmap(output);
+                text.draw_image(
+                    image_brush(&image, ImageQuality::Low, 1.0),
+                    Affine::IDENTITY,
+                );
+                continue;
+            }
             let mask = self.renderer.render(&coverage, self.size())?;
             let paint = match brush {
                 Brush::Solid(color) => {

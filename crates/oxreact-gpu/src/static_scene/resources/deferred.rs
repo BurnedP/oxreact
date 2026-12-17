@@ -228,7 +228,8 @@ impl Resources {
             .map(|d| d.replay.take().expect("a batched raster has a live scene"))
             .collect();
         let _record = timing::enabled().then(|| timing::canvas(0, [0, 0], 0));
-        let (result, failure) = scope::scoped(device, || canvas.finish_many(pendings));
+        let colorizer = Colorizer { device, effects };
+        let (result, failure) = scope::scoped(device, || canvas.finish_many(pendings, &colorizer));
         match scope::Next::after(failure, false) {
             scope::Next::Done => {
                 let filled = result?;
@@ -297,7 +298,10 @@ impl Resources {
                 None => self.rebuild(device, queue, effects, canvas, &deferred),
             };
             let (result, failure) = match pending {
-                Ok(pending) => scope::scoped(device, || canvas.finish(pending)),
+                Ok(pending) => {
+                    let colorizer = Colorizer { device, effects };
+                    scope::scoped(device, || canvas.finish(pending, &colorizer))
+                }
                 Err(Rebuild::Gpu(failure)) => (Ok(None), Some(failure)),
                 Err(Rebuild::Error(error)) => (Err(error), None),
             };
@@ -389,6 +393,25 @@ pub(super) enum Rebuild {
     /// The GPU ran out of memory or reported a validation error.
     Gpu(Failure),
     Error(Error),
+}
+
+/// The text colour pass, for rasters that run after their playback.
+pub(super) struct Colorizer<'a> {
+    pub(super) device: &'a wgpu::Device,
+    pub(super) effects: &'a Effects,
+}
+
+impl oxreact_canvas::Colorize for Colorizer<'_> {
+    fn colorize_into(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        mask: &wgpu::Texture,
+        color: [f32; 4],
+        target: &wgpu::Texture,
+    ) {
+        self.effects
+            .canvas_text_coverage_into(self.device, encoder, mask, color, target);
+    }
 }
 
 /// Copy all of `from` into `to`, which has the same size.

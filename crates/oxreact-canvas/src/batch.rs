@@ -18,7 +18,7 @@ use vello::{
     peniko::Fill,
 };
 
-use crate::{Error, Pending, Renderer};
+use crate::{Colorize, Error, Pending, Renderer};
 
 /// The scratch texture's largest side.
 pub const BATCH_SIDE: u32 = 2048;
@@ -91,7 +91,8 @@ impl Renderer {
     /// another's texture, and each must fit [`BatchPacker::accepts`].
     pub fn finish_many(
         &mut self,
-        pendings: Vec<Pending>,
+        mut pendings: Vec<Pending>,
+        colorize: &dyn Colorize,
     ) -> Result<Vec<Option<wgpu::Texture>>, Error> {
         if pendings
             .iter()
@@ -114,10 +115,15 @@ impl Renderer {
             }
             return Err("canvas rasters do not fit one batch".into());
         }
-        let result = if rasters.is_empty() {
-            Ok(())
+        let masks: Vec<_> = pendings
+            .iter_mut()
+            .flat_map(|p| std::mem::take(&mut p.masks))
+            .collect();
+        let settled = self.settle(masks, colorize);
+        let result = if settled.is_err() || rasters.is_empty() {
+            settled
         } else {
-            self.raster_cells(&pendings, &packer, &rasters)
+            self.raster_cells(&pendings, &packer)
         };
         let mut finished = Vec::with_capacity(pendings.len());
         for pending in pendings {
@@ -144,35 +150,42 @@ impl Renderer {
         result.map(|()| finished)
     }
 
-    fn raster_cells(
+    fn raster_cells(&mut self, pendings: &[Pending], packer: &BatchPacker) -> Result<(), Error> {
+        let jobs: Vec<_> = pendings
+            .iter()
+            .filter(|p| p.needs_raster())
+            .map(|p| {
+                let target = p.target.as_ref().expect("a pending raster has a target");
+                (&p.batch.scene, p.size, target)
+            })
+            .collect();
+        self.raster_jobs(&jobs, packer)
+    }
+
+    /// Raster each `(scene, size, target)` into the cell `packer` placed it
+    /// in (in order), with one Vello render, then copy the cells out.
+    pub(crate) fn raster_jobs(
         &mut self,
-        pendings: &[Pending],
+        jobs: &[(&Scene, [u32; 2], &wgpu::Texture)],
         packer: &BatchPacker,
-        sizes: &[[u32; 2]],
     ) -> Result<(), Error> {
-        let rastered: Vec<_> = pendings.iter().filter(|p| p.needs_raster()).collect();
         let mut scene = Scene::new();
-        for (pending, &[x, y]) in rastered.iter().zip(&packer.cells) {
-            let [width, height] = pending.size;
-            let [x, y, width, height] = [x, y, width, height].map(f64::from);
+        for (&(job, size, _), &[x, y]) in jobs.iter().zip(&packer.cells) {
+            let [x, y, width, height] = [x, y, size[0], size[1]].map(f64::from);
             scene.push_clip_layer(
                 Fill::NonZero,
                 Affine::IDENTITY,
                 &Rect::new(x, y, x + width, y + height),
             );
-            scene.append(&pending.batch.scene, Some(Affine::translate((x, y))));
+            scene.append(job, Some(Affine::translate((x, y))));
             scene.pop_layer();
         }
-        let extent = packer.extent(sizes);
+        let sizes: Vec<_> = jobs.iter().map(|&(_, size, _)| size).collect();
+        let extent = packer.extent(&sizes);
         let cells = self.allocate(extent);
         self.raster(&scene, extent, &cells)?;
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        for (pending, &[x, y]) in rastered.iter().zip(&packer.cells) {
-            let target = pending
-                .target
-                .as_ref()
-                .expect("a pending raster has a target");
-            let [width, height] = pending.size;
+        for (&(_, [width, height], target), &[x, y]) in jobs.iter().zip(&packer.cells) {
             encoder.copy_texture_to_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &cells,
