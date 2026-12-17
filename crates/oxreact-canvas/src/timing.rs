@@ -111,10 +111,15 @@ pub enum Stage {
     Acquire,
     /// Sync mode: the GPU running the present blit.
     PresentGpu,
+    /// Encoding and submitting the colour passes of deferred glyph masks.
+    Colorize,
+    /// Building the scene of a batched raster and copying its cells out
+    /// (the Vello raster itself is `Vello`).
+    Cells,
 }
 
 impl Stage {
-    pub const ALL: [Stage; 20] = [
+    pub const ALL: [Stage; 22] = [
         Stage::Latch,
         Stage::Drain,
         Stage::Canvas,
@@ -135,6 +140,8 @@ impl Stage {
         Stage::Present,
         Stage::Acquire,
         Stage::PresentGpu,
+        Stage::Colorize,
+        Stage::Cells,
     ];
 
     /// The stage's name in timing output.
@@ -160,6 +167,8 @@ impl Stage {
             Stage::Present => "present",
             Stage::Acquire => "acquire",
             Stage::PresentGpu => "presentGpu",
+            Stage::Colorize => "colorize",
+            Stage::Cells => "cells",
         }
     }
 }

@@ -169,6 +169,7 @@ impl Renderer {
         jobs: &[(&Scene, [u32; 2], &wgpu::Texture)],
         packer: &BatchPacker,
     ) -> Result<(), Error> {
+        let cells_span = crate::timing::span(crate::timing::Stage::Cells);
         let mut scene = Scene::new();
         for (&(job, size, _), &[x, y]) in jobs.iter().zip(&packer.cells) {
             let [x, y, width, height] = [x, y, size[0], size[1]].map(f64::from);
@@ -183,7 +184,9 @@ impl Renderer {
         let sizes: Vec<_> = jobs.iter().map(|&(_, size, _)| size).collect();
         let extent = packer.extent(&sizes);
         let cells = self.allocate(extent);
+        drop(cells_span);
         self.raster(&scene, extent, &cells)?;
+        let _cells = crate::timing::span(crate::timing::Stage::Cells);
         let mut encoder = self.device.create_command_encoder(&Default::default());
         for (&(_, [width, height], target), &[x, y]) in jobs.iter().zip(&packer.cells) {
             encoder.copy_texture_to_texture(

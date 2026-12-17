@@ -1209,7 +1209,10 @@ impl<I: Inputs> Playback<'_, I> {
             if let Brush::Solid(color) = brush {
                 // Rastered with the canvas (`text.rs`).
                 let size = self.size();
-                let output = self.inputs.text_target(size);
+                let output = {
+                    let _alloc = timing::span(timing::Stage::Alloc);
+                    self.inputs.text_target(size)
+                };
                 self.masks.push(TextMask {
                     scene: coverage,
                     size,

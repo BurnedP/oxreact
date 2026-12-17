@@ -68,6 +68,7 @@ impl Renderer {
             }
         }
         self.raster_into_cells(&cells, &packer)?;
+        let _colorize = crate::timing::span(crate::timing::Stage::Colorize);
         let mut encoder = self.device.create_command_encoder(&Default::default());
         for mask in &masks {
             colorize.colorize_into(&mut encoder, &mask.mask, mask.color, &mask.output);
