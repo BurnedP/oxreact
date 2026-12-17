@@ -29,7 +29,7 @@ const TILE: u32 = 16;
 /// [`BATCH_SIDE`] square.
 #[derive(Debug, Default)]
 pub struct BatchPacker {
-    cells: Vec<[u32; 2]>,
+    pub(crate) cells: Vec<[u32; 2]>,
     /// The current row: its top, its height and the next free x.
     row_y: u32,
     row_height: u32,
@@ -123,7 +123,7 @@ impl Renderer {
         let result = if settled.is_err() || rasters.is_empty() {
             settled
         } else {
-            self.raster_cells(&pendings, &packer)
+            self.raster_pendings(&pendings, &packer)
         };
         let mut finished = Vec::with_capacity(pendings.len());
         for pending in pendings {
@@ -150,7 +150,7 @@ impl Renderer {
         result.map(|()| finished)
     }
 
-    fn raster_cells(&mut self, pendings: &[Pending], packer: &BatchPacker) -> Result<(), Error> {
+    fn raster_pendings(&mut self, pendings: &[Pending], packer: &BatchPacker) -> Result<(), Error> {
         let jobs: Vec<_> = pendings
             .iter()
             .filter(|p| p.needs_raster())
@@ -169,9 +169,27 @@ impl Renderer {
         jobs: &[(&Scene, [u32; 2], &wgpu::Texture)],
         packer: &BatchPacker,
     ) -> Result<(), Error> {
+        let scenes: Vec<_> = jobs.iter().map(|&(scene, size, _)| (scene, size)).collect();
+        let cells = self.raster_cells(&scenes, packer)?;
+        let _cells = crate::timing::span(crate::timing::Stage::Cells);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        for (&(_, size, target), &origin) in jobs.iter().zip(&packer.cells) {
+            copy_cell(&mut encoder, &cells, origin, size, target);
+        }
+        self.queue.submit([encoder.finish()]);
+        Ok(())
+    }
+
+    /// Raster each `(scene, size)` into the cell `packer` placed it in (in
+    /// order), with one Vello render, and return the texture of cells.
+    pub(crate) fn raster_cells(
+        &mut self,
+        scenes: &[(&Scene, [u32; 2])],
+        packer: &BatchPacker,
+    ) -> Result<wgpu::Texture, Error> {
         let cells_span = crate::timing::span(crate::timing::Stage::Cells);
         let mut scene = Scene::new();
-        for (&(job, size, _), &[x, y]) in jobs.iter().zip(&packer.cells) {
+        for (&(job, size), &[x, y]) in scenes.iter().zip(&packer.cells) {
             let [x, y, width, height] = [x, y, size[0], size[1]].map(f64::from);
             scene.push_clip_layer(
                 Fill::NonZero,
@@ -181,32 +199,37 @@ impl Renderer {
             scene.append(job, Some(Affine::translate((x, y))));
             scene.pop_layer();
         }
-        let sizes: Vec<_> = jobs.iter().map(|&(_, size, _)| size).collect();
+        let sizes: Vec<_> = scenes.iter().map(|&(_, size)| size).collect();
         let extent = packer.extent(&sizes);
         let cells = self.allocate(extent);
         drop(cells_span);
         self.raster(&scene, extent, &cells)?;
-        let _cells = crate::timing::span(crate::timing::Stage::Cells);
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        for (&(_, [width, height], target), &[x, y]) in jobs.iter().zip(&packer.cells) {
-            encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &cells,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d { x, y, z: 0 },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                target.as_image_copy(),
-                wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
-        self.queue.submit([encoder.finish()]);
-        Ok(())
+        Ok(cells)
     }
+}
+
+/// Copy the `size` cell at `origin` of `cells` to the corner of `target`.
+pub(crate) fn copy_cell(
+    encoder: &mut wgpu::CommandEncoder,
+    cells: &wgpu::Texture,
+    [x, y]: [u32; 2],
+    [width, height]: [u32; 2],
+    target: &wgpu::Texture,
+) {
+    encoder.copy_texture_to_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: cells,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x, y, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        },
+        target.as_image_copy(),
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
 }
 
 #[cfg(test)]

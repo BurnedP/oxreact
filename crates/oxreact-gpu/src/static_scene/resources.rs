@@ -1039,15 +1039,14 @@ impl CanvasInputs<'_> {
 }
 
 impl oxreact_canvas::Colorize for CanvasInputs<'_> {
-    fn colorize_into(
+    fn colorize_cells(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        mask: &wgpu::Texture,
-        color: [f32; 4],
-        target: &wgpu::Texture,
-    ) {
+        masks: &wgpu::Texture,
+        cells: &[([u32; 4], [f32; 4])],
+    ) -> wgpu::Texture {
         self.effects
-            .canvas_text_coverage_into(self.device, encoder, mask, color, target);
+            .canvas_text_cells(self.device, encoder, masks, cells)
     }
 }
 

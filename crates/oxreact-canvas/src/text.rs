@@ -13,27 +13,26 @@
 
 use vello::Scene;
 
-use crate::{BatchPacker, Error, Renderer};
+use crate::{BatchPacker, Error, Renderer, batch::copy_cell};
 
-/// Encodes the document renderer's grayscale coverage transfer: `mask`
-/// (white glyph coverage) in `color` (straight sRGB) into `target`, a
-/// texture from [`crate::Inputs::text_target`] of the same size.
+/// Encodes the document renderer's grayscale coverage transfer.
 pub trait Colorize {
-    fn colorize_into(
+    /// For each `(cell, colour)`, the transfer of `masks`' white glyph
+    /// coverage in that cell (`[x, y, width, height]`) in the colour
+    /// (straight sRGB), into the same cell of a new texture of `masks`'
+    /// size, which it returns. Pixels outside every cell are unspecified.
+    fn colorize_cells(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        mask: &wgpu::Texture,
-        color: [f32; 4],
-        target: &wgpu::Texture,
-    );
+        masks: &wgpu::Texture,
+        cells: &[([u32; 4], [f32; 4])],
+    ) -> wgpu::Texture;
 }
 
 /// One deferred glyph mask and the colour pass that consumes it.
 pub(crate) struct TextMask {
     pub(crate) scene: Scene,
     pub(crate) size: [u32; 2],
-    /// Where Vello rasters the coverage.
-    pub(crate) mask: wgpu::Texture,
     pub(crate) color: [f32; 4],
     /// What the canvas scene samples, filled by the colour pass.
     pub(crate) output: wgpu::Texture,
@@ -50,6 +49,7 @@ impl Renderer {
         if masks.is_empty() {
             return Ok(());
         }
+        let mut encoder = self.device.create_command_encoder(&Default::default());
         let mut cells = Vec::new();
         let mut packer = BatchPacker::default();
         for mask in &masks {
@@ -57,41 +57,48 @@ impl Renderer {
                 cells.push(mask);
                 continue;
             }
-            if BatchPacker::accepts(mask.size) {
-                self.raster_into_cells(&cells, &packer)?;
-                cells.clear();
-                packer = BatchPacker::default();
-                packer.add(mask.size);
+            self.colorize_masks(&mut encoder, &cells, &packer, colorize)?;
+            cells.clear();
+            packer = BatchPacker::default();
+            if packer.add(mask.size) {
                 cells.push(mask);
             } else {
-                self.raster(&mask.scene, mask.size, &mask.mask)?;
+                // Too large to share: a texture of its own, one cell.
+                packer.cells.push([0, 0]);
+                self.colorize_masks(&mut encoder, &[mask], &packer, colorize)?;
+                packer = BatchPacker::default();
             }
         }
-        self.raster_into_cells(&cells, &packer)?;
+        self.colorize_masks(&mut encoder, &cells, &packer, colorize)?;
         let _colorize = crate::timing::span(crate::timing::Stage::Colorize);
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        for mask in &masks {
-            colorize.colorize_into(&mut encoder, &mask.mask, mask.color, &mask.output);
-        }
         self.queue.submit([encoder.finish()]);
         Ok(())
     }
 
-    fn raster_into_cells(
+    /// Raster `masks` into the cells `packer` placed them in, then encode
+    /// their colour passes and the copies into their output textures.
+    fn colorize_masks(
         &mut self,
+        encoder: &mut wgpu::CommandEncoder,
         masks: &[&TextMask],
         packer: &BatchPacker,
+        colorize: &dyn Colorize,
     ) -> Result<(), Error> {
-        match masks {
-            [] => Ok(()),
-            [mask] => self.raster(&mask.scene, mask.size, &mask.mask),
-            _ => {
-                let jobs: Vec<_> = masks
-                    .iter()
-                    .map(|mask| (&mask.scene, mask.size, &mask.mask))
-                    .collect();
-                self.raster_jobs(&jobs, packer)
-            }
+        if masks.is_empty() {
+            return Ok(());
         }
+        let scenes: Vec<_> = masks.iter().map(|mask| (&mask.scene, mask.size)).collect();
+        let coverage = self.raster_cells(&scenes, packer)?;
+        let _colorize = crate::timing::span(crate::timing::Stage::Colorize);
+        let cells: Vec<_> = masks
+            .iter()
+            .zip(&packer.cells)
+            .map(|(mask, &[x, y])| ([x, y, mask.size[0], mask.size[1]], mask.color))
+            .collect();
+        let colored = colorize.colorize_cells(encoder, &coverage, &cells);
+        for (mask, &origin) in masks.iter().zip(&packer.cells) {
+            copy_cell(encoder, &colored, origin, mask.size, &mask.output);
+        }
+        Ok(())
     }
 }

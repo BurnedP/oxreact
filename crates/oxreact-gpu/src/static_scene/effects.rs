@@ -282,39 +282,75 @@ impl Effects {
         target.texture
     }
 
-    /// The texture [`Effects::canvas_text_coverage_into`] fills.
+    /// The texture a cell of [`Effects::canvas_text_cells`] is copied into.
     pub fn canvas_text_target(device: &wgpu::Device, size: [u32; 2]) -> wgpu::Texture {
         Target::new(device, size).texture
     }
 
-    /// The solid-colour pass of [`Effects::canvas_text_coverage`], encoded
-    /// into `encoder` and drawn into `target`, which is the mask's size.
-    pub fn canvas_text_coverage_into(
+    /// The solid-colour pass of [`Effects::canvas_text_coverage`] for each
+    /// `(cell, colour)` of `masks`, in one render pass: each draw is
+    /// scissored to its cell, and the effect reads its input at the pixel
+    /// it writes, so a cell gets exactly what its mask alone would.
+    pub fn canvas_text_cells(
         &self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
-        mask: &wgpu::Texture,
-        color: [f32; 4],
-        target: &wgpu::Texture,
-    ) {
-        let coverage = mask.create_view(&Default::default());
-        let target = Target {
-            view: target.create_view(&Default::default()),
-            texture: target.clone(),
-        };
-        let params = Params {
-            options: [8, 0, 0, 0],
-            color,
-            ..Params::zeroed()
-        };
-        self.draw(
-            device,
-            encoder,
-            &target,
-            [&coverage, &coverage, &coverage],
-            params,
-            false,
-        );
+        masks: &wgpu::Texture,
+        cells: &[([u32; 4], [f32; 4])],
+    ) -> wgpu::Texture {
+        let target = Target::new(device, [masks.width(), masks.height()]);
+        let coverage = masks.create_view(&Default::default());
+        let align = u64::from(device.limits().min_uniform_buffer_offset_alignment);
+        let slot = (size_of::<Params>() as u64).next_multiple_of(align);
+        let mut bytes = vec![0u8; (slot as usize) * cells.len().max(1)];
+        for (index, (_, color)) in cells.iter().enumerate() {
+            let params = Params {
+                options: [8, 0, 0, 0],
+                color: *color,
+                ..Params::zeroed()
+            };
+            let at = index * slot as usize;
+            bytes[at..at + size_of::<Params>()].copy_from_slice(bytemuck::bytes_of(&params));
+        }
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("oxreact text colour parameters"),
+            contents: &bytes,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let binds: Vec<_> = (0..cells.len() as u64)
+            .map(|index| {
+                let view = |binding| wgpu::BindGroupEntry {
+                    binding,
+                    resource: wgpu::BindingResource::TextureView(&coverage),
+                };
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("oxreact text colour inputs"),
+                    layout: &self.bindings,
+                    entries: &[
+                        view(0),
+                        view(1),
+                        view(2),
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &uniform,
+                                offset: index * slot,
+                                size: wgpu::BufferSize::new(size_of::<Params>() as u64),
+                            }),
+                        },
+                    ],
+                })
+            })
+            .collect();
+        let mut pass = target.pass(encoder, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
+        pass.set_pipeline(&self.replace);
+        for (([x, y, width, height], _), bind) in cells.iter().zip(&binds) {
+            pass.set_scissor_rect(*x, *y, *width, *height);
+            pass.set_bind_group(0, bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        drop(pass);
+        target.texture
     }
 
     pub fn canvas_filter(

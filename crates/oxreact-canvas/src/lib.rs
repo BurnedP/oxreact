@@ -100,7 +100,8 @@ pub trait Inputs: Colorize {
     /// isolated glyph mask, using the text paint's sRGB color per pixel.
     fn colorize_text(&self, mask: wgpu::Texture, paint: TextPaint) -> wgpu::Texture;
 
-    /// A texture for a later [`Colorize::colorize_into`] of `size`.
+    /// A texture of `size` that a colour pass's cell is copied into later
+    /// (see [`Colorize::colorize_cells`]).
     fn text_target(&self, size: [u32; 2]) -> wgpu::Texture;
 
     /// Filter an isolated drawing operation in bitmap coordinates. Texture
@@ -1216,7 +1217,6 @@ impl<I: Inputs> Playback<'_, I> {
                 self.masks.push(TextMask {
                     scene: coverage,
                     size,
-                    mask: self.renderer.allocate(size),
                     color: color.multiply_alpha(state.alpha).components,
                     output: output.clone(),
                 });
