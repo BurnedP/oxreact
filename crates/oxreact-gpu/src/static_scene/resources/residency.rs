@@ -264,7 +264,7 @@ impl Resources {
         false
     }
 
-    fn is_in_host_memory(&self, key: CanvasKey, prefix: ResourceSeq) -> bool {
+    pub(super) fn is_in_host_memory(&self, key: CanvasKey, prefix: ResourceSeq) -> bool {
         matches!(self.offloaded(key, prefix), Some(Offloaded::Host(_)))
     }
 
@@ -321,6 +321,7 @@ impl Resources {
         keep: Option<CanvasKey>,
     ) {
         canvas.release_vello();
+        self.mark_deferred_stale();
         let pool = self.memory.pool();
         let used = pool.used();
         let budget = pool.lower_after_failure(used);
@@ -353,7 +354,10 @@ impl Resources {
             .canvases
             .iter()
             .filter_map(|(key, versions)| {
-                let version = versions.last().filter(|v| v.freed.is_none())?;
+                // A deferred version's texture is not drawn yet.
+                let version = versions
+                    .last()
+                    .filter(|v| v.freed.is_none() && !v.deferred)?;
                 let bytes = version.canvas_bytes();
                 (bytes > 0).then_some((*key, bytes))
             })

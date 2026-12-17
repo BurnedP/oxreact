@@ -2,6 +2,7 @@
 //! Decode and execute document-thread Canvas 2D commands on the render device.
 
 mod hairline;
+mod reads;
 pub mod timing;
 mod wire;
 
@@ -22,6 +23,7 @@ use vello::{
     },
 };
 
+pub use reads::reads_canvas_pixels;
 use wire::{Command, Draw, Run};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -160,6 +162,15 @@ pub struct Renderer {
     queue: wgpu::Queue,
     vello: Option<vello::Renderer>,
     documents: HashMap<DocumentId, DocumentState>,
+    /// [`Pending`] replays not yet finished or discarded. While any exists,
+    /// images they may sample stay registered with Vello.
+    live: usize,
+    /// Images forgotten while a [`Pending`] was live, unregistered when the
+    /// last one ends.
+    deferred: Vec<ImageData>,
+    /// Bumped each time Vello is dropped, which drops every registration a
+    /// [`Pending`] scene relies on.
+    generation: u64,
 }
 
 /// What the renderer keeps for one document: its source images registered
@@ -228,6 +239,9 @@ impl Renderer {
             queue: queue.clone(),
             vello: None,
             documents: HashMap::new(),
+            live: 0,
+            deferred: Vec::new(),
+            generation: 0,
         }
     }
 
@@ -260,15 +274,47 @@ impl Renderer {
             document.cached_images.clear();
         }
         self.vello = None;
+        // Every pending scene sampled images registered with the dropped
+        // renderer: it can only be discarded and replayed.
+        self.live = 0;
+        self.deferred.clear();
+        self.generation += 1;
+    }
+
+    /// The generation of the current Vello renderer (see [`Pending::is_stale`]).
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Forget everything the renderer holds for a retired document.
     pub fn retire_document(&mut self, document: DocumentId) {
-        if let Some(state) = self.documents.remove(&document)
-            && let Some(vello) = &mut self.vello
-        {
+        if let Some(state) = self.documents.remove(&document) {
             for (_, image) in state.cached_images.into_values() {
-                vello.unregister_texture(image);
+                self.unregister(image);
+            }
+        }
+    }
+
+    /// Unregister `image` now, or once no [`Pending`] scene can sample it.
+    fn unregister(&mut self, image: ImageData) {
+        if self.live > 0 {
+            self.deferred.push(image);
+        } else if let Some(vello) = &mut self.vello {
+            vello.unregister_texture(image);
+        }
+    }
+
+    /// One [`Pending`] ended. The last one releases the deferred images.
+    fn end_pending(&mut self, generation: u64) {
+        if generation != self.generation {
+            return;
+        }
+        self.live = self.live.saturating_sub(1);
+        if self.live == 0 {
+            for image in std::mem::take(&mut self.deferred) {
+                if let Some(vello) = &mut self.vello {
+                    vello.unregister_texture(image);
+                }
             }
         }
     }
@@ -284,34 +330,154 @@ impl Renderer {
         stream: &[u8],
         inputs: &impl Inputs,
     ) -> Result<Option<wgpu::Texture>, Error> {
-        let commands = {
-            let _decode = timing::span(timing::Stage::Decode);
-            wire::decode(stream)?
+        let pending = self.play(document, id, context, Start::Fresh(target), stream, inputs)?;
+        self.finish(pending)
+    }
+
+    /// Replay the stream but leave its last raster for [`Renderer::finish`].
+    /// The returned [`Pending`] already owns the texture that raster fills
+    /// ([`Pending::texture`]), so later replays can sample it, as long as
+    /// they are finished after it. [`Start::Continue`] appends the stream to
+    /// a pending replay of the same canvas, which then rasters once for both.
+    pub fn play(
+        &mut self,
+        document: DocumentId,
+        id: NodeId,
+        context: &mut Context,
+        start: Start<'_>,
+        stream: &[u8],
+        inputs: &impl Inputs,
+    ) -> Result<Pending, Error> {
+        // A continued replay stays live throughout, so images forgotten
+        // since it sampled them stay registered until it ends.
+        let continued = match &start {
+            Start::Continue(pending) if pending.generation != self.generation => {
+                return Err("a pending canvas replay outlived its Vello renderer".into());
+            }
+            Start::Continue(_) => true,
+            Start::Fresh(_) => false,
         };
-        self.vello_mut()?;
-        let mut next = context.clone();
+        let generation = self.generation;
+        match self.replay(document, id, context, start, stream, inputs) {
+            Ok(pending) => {
+                if !continued {
+                    self.live += 1;
+                }
+                Ok(pending)
+            }
+            Err(error) => {
+                if continued {
+                    self.end_pending(generation);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn replay(
+        &mut self,
+        document: DocumentId,
+        id: NodeId,
+        context: &mut Context,
+        start: Start<'_>,
+        stream: &[u8],
+        inputs: &impl Inputs,
+    ) -> Result<Pending, Error> {
+        let (bitmap, size, batch, overrides, changed, target) = match start {
+            Start::Fresh(target) => {
+                let (bitmap, size) = match target {
+                    Target::Bitmap(bitmap) => {
+                        (Some(bitmap.clone()), [bitmap.width(), bitmap.height()])
+                    }
+                    Target::Blank(size) => (None, size),
+                };
+                (bitmap, size, SceneBatch::default(), Vec::new(), false, None)
+            }
+            Start::Continue(pending) => {
+                let Pending {
+                    bitmap,
+                    size,
+                    batch,
+                    overrides,
+                    changed,
+                    target,
+                    ..
+                } = *pending;
+                (bitmap, size, batch, overrides, changed, target)
+            }
+        };
+        // From here the playback owns the overrides: dropping it on an
+        // error unregisters them.
         let mut playback = Playback {
             renderer: self,
             document,
             inputs,
             id,
-            size: match target {
-                Target::Bitmap(bitmap) => [bitmap.width(), bitmap.height()],
-                Target::Blank(size) => size,
-            },
-            bitmap: match target {
-                Target::Bitmap(bitmap) => Some(bitmap.clone()),
-                Target::Blank(_) => None,
-            },
-            batch: SceneBatch::default(),
-            overrides: Vec::new(),
+            size,
+            bitmap,
+            batch,
+            overrides,
             images: HashMap::new(),
-            changed: false,
+            changed,
+            target,
         };
+        let commands = {
+            let _decode = timing::span(timing::Stage::Decode);
+            wire::decode(stream)?
+        };
+        playback.renderer.vello_mut()?;
+        let mut next = context.clone();
         playback.play(commands, &mut next)?;
-        playback.finish_batch()?;
+        let pending = playback.into_pending()?;
         *context = next;
-        Ok(playback.changed.then(|| playback.bitmap.clone()).flatten())
+        Ok(pending)
+    }
+
+    /// Run a pending replay's last raster. Returns the canvas's new bitmap,
+    /// or none when the replays changed no pixels.
+    pub fn finish(&mut self, pending: Pending) -> Result<Option<wgpu::Texture>, Error> {
+        if pending.generation != self.generation {
+            return Err("a pending canvas replay outlived its Vello renderer".into());
+        }
+        let result = match (&pending.target, pending.batch.pending) {
+            (Some(target), true) => self.raster(&pending.batch.scene, pending.size, target),
+            _ => Ok(()),
+        };
+        let Pending {
+            bitmap,
+            overrides,
+            changed,
+            target,
+            generation,
+            ..
+        } = pending;
+        for image in overrides {
+            if let Some(vello) = &mut self.vello {
+                vello.unregister_texture(image);
+            }
+        }
+        self.end_pending(generation);
+        result?;
+        Ok(if target.is_some() {
+            target
+        } else {
+            bitmap.filter(|_| changed)
+        })
+    }
+
+    /// Drop a pending replay without its last raster, such as one whose
+    /// Vello renderer is gone or whose canvas is replayed again from the
+    /// start.
+    pub fn discard(&mut self, pending: Pending) {
+        if pending.generation != self.generation {
+            return;
+        }
+        for image in pending.overrides {
+            if let Some(vello) = &mut self.vello {
+                vello.unregister_texture(image);
+            }
+        }
+        self.end_pending(pending.generation);
     }
 
     /// Forget a source whose bitmap was replaced or freed by the queue.
@@ -320,10 +486,8 @@ impl Renderer {
             .documents
             .get_mut(&document)
             .and_then(|state| state.cached_images.remove(&source));
-        if let Some((_, image)) = cached
-            && let Some(vello) = &mut self.vello
-        {
-            vello.unregister_texture(image);
+        if let Some((_, image)) = cached {
+            self.unregister(image);
         }
     }
 
@@ -381,18 +545,19 @@ impl Renderer {
     }
 
     fn render(&mut self, scene: &Scene, size: [u32; 2]) -> Result<wgpu::Texture, Error> {
-        let [width, height] = size;
+        let texture = self.allocate(size);
+        self.raster(scene, size, &texture)?;
+        Ok(texture)
+    }
+
+    /// A new canvas bitmap texture of `size`.
+    fn allocate(&self, [width, height]: [u32; 2]) -> wgpu::Texture {
         if timing::enabled() {
             let pixels = u64::from(width) * u64::from(height);
-            timing::count(timing::Count::Rasters, 1);
-            timing::count(timing::Count::RasterPixels, pixels);
             timing::count(timing::Count::AllocBytes, pixels * 4);
-            if scene.encoding().is_empty() {
-                timing::count(timing::Count::EmptyRasters, 1);
-            }
         }
-        let alloc = timing::span(timing::Stage::Alloc);
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+        let _alloc = timing::span(timing::Stage::Alloc);
+        self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("oxreact canvas bitmap"),
             size: wgpu::Extent3d {
                 width,
@@ -405,10 +570,28 @@ impl Renderer {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::STORAGE_BINDING
                 | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-        });
-        drop(alloc);
+        })
+    }
+
+    /// Draw `scene` into all of `texture`, which is `size`.
+    fn raster(
+        &mut self,
+        scene: &Scene,
+        size: [u32; 2],
+        texture: &wgpu::Texture,
+    ) -> Result<(), Error> {
+        let [width, height] = size;
+        if timing::enabled() {
+            let pixels = u64::from(width) * u64::from(height);
+            timing::count(timing::Count::Rasters, 1);
+            timing::count(timing::Count::RasterPixels, pixels);
+            if scene.encoding().is_empty() {
+                timing::count(timing::Count::EmptyRasters, 1);
+            }
+        }
         let Self {
             device,
             queue,
@@ -441,7 +624,62 @@ impl Renderer {
             vello_encoding::dropped_images().saturating_sub(dropped),
         );
         timing::gpu_wait(device, timing::Stage::VelloGpu);
-        Ok(texture)
+        Ok(())
+    }
+}
+
+/// Where [`Renderer::play`] starts.
+#[derive(Debug)]
+pub enum Start<'a> {
+    /// From the canvas's current bitmap.
+    Fresh(Target<'a>),
+    /// From a pending replay of the same canvas, whose scene the stream
+    /// extends.
+    Continue(Box<Pending>),
+}
+
+/// A canvas replay whose last raster has not run (see [`Renderer::play`]).
+/// It must end in [`Renderer::finish`], [`Renderer::discard`] or a
+/// [`Start::Continue`]; dropping it leaks its Vello registrations.
+pub struct Pending {
+    /// The pixels the scene starts from, `None` while transparent.
+    bitmap: Option<wgpu::Texture>,
+    size: [u32; 2],
+    batch: SceneBatch,
+    overrides: Vec<ImageData>,
+    changed: bool,
+    /// The texture the last raster fills; set when the scene has work.
+    target: Option<wgpu::Texture>,
+    generation: u64,
+}
+
+impl Pending {
+    /// The canvas's bitmap once this replay is finished, or `None` when it
+    /// changed no pixels. A pending raster fills it in [`Renderer::finish`].
+    pub fn texture(&self) -> Option<&wgpu::Texture> {
+        self.target
+            .as_ref()
+            .or(self.bitmap.as_ref().filter(|_| self.changed))
+    }
+
+    /// Whether [`Renderer::finish`] still has to raster the scene.
+    pub fn needs_raster(&self) -> bool {
+        self.batch.pending && self.target.is_some()
+    }
+
+    /// Whether the Vello renderer it registered images with was dropped.
+    pub fn is_stale(&self, renderer: &Renderer) -> bool {
+        self.generation != renderer.generation
+    }
+}
+
+impl fmt::Debug for Pending {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pending")
+            .field("size", &self.size)
+            .field("needs_raster", &self.needs_raster())
+            .field("changed", &self.changed)
+            .finish_non_exhaustive()
     }
 }
 
@@ -586,9 +824,29 @@ struct Playback<'a, I> {
     overrides: Vec<ImageData>,
     images: HashMap<Source, ImageData>,
     changed: bool,
+    /// The texture a continued [`Pending`] already allocated for its raster.
+    target: Option<wgpu::Texture>,
 }
 
 impl<I: Inputs> Playback<'_, I> {
+    /// End the replay before its last raster. A scene with work gets the
+    /// texture that raster will fill now, so the canvas has a bitmap to
+    /// sample from this point on.
+    fn into_pending(mut self) -> Result<Pending, Error> {
+        if self.batch.pending && self.target.is_none() {
+            self.target = Some(self.renderer.allocate(self.size));
+        }
+        Ok(Pending {
+            bitmap: self.bitmap.take(),
+            size: self.size,
+            batch: std::mem::take(&mut self.batch),
+            overrides: std::mem::take(&mut self.overrides),
+            changed: self.changed,
+            target: self.target.take(),
+            generation: self.renderer.generation,
+        })
+    }
+
     fn play(&mut self, commands: Vec<Command<'_>>, context: &mut Context) -> Result<(), Error> {
         let mut paths = HashMap::new();
         let mut paints = HashMap::new();
@@ -712,7 +970,14 @@ impl<I: Inputs> Playback<'_, I> {
 
     fn finish_batch(&mut self) -> Result<(), Error> {
         if self.batch.pending {
-            self.bitmap = Some(self.renderer.render(&self.batch.scene, self.size())?);
+            self.bitmap = Some(match self.target.take() {
+                Some(target) => {
+                    self.renderer
+                        .raster(&self.batch.scene, self.size, &target)?;
+                    target
+                }
+                None => self.renderer.render(&self.batch.scene, self.size())?,
+            });
             self.batch.scene.reset();
             self.batch.pending = false;
             self.changed = true;

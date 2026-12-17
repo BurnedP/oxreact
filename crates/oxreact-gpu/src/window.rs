@@ -925,6 +925,7 @@ mod tests {
             scene
                 .apply_resources([ResourceMessage {
                     document: oxreact_types::DocumentId::ROOT,
+                    boundary: true,
                     seq: ResourceSeq(seq),
                     update: ResourceUpdate::ResizeCanvas { id, size },
                 }])

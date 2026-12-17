@@ -532,6 +532,7 @@ fn atlas_shows_each_page_with_an_occupancy_bar_only_while_it_is_on() {
     gpu.apply_resources([
         ResourceMessage {
             document: oxreact_types::DocumentId::ROOT,
+            boundary: true,
             seq: ResourceSeq(1),
             update: ResourceUpdate::PutImage {
                 key: ImageKey(1),
@@ -540,6 +541,7 @@ fn atlas_shows_each_page_with_an_occupancy_bar_only_while_it_is_on() {
         },
         ResourceMessage {
             document: oxreact_types::DocumentId::ROOT,
+            boundary: true,
             seq: ResourceSeq(2),
             update: ResourceUpdate::PutGlyph {
                 key: GlyphKey {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+mod deferred;
 mod residency;
 
 pub use self::residency::CanvasMemoryStats;
@@ -19,6 +20,7 @@ use oxreact_types::{
 };
 use wgpu::util::StagingBelt;
 
+use self::deferred::{Base, Chain, Deferred};
 use self::residency::{Offloaded, bitmap_bytes};
 use super::{
     canvas_memory::{CanvasKey, CanvasMemory, Pool},
@@ -56,6 +58,9 @@ pub(super) struct Resource {
     /// A canvas version whose bitmap is not on the GPU. `levels` is empty
     /// while it is set, and the next use puts the bitmap back.
     offloaded: Option<Offloaded>,
+    /// A canvas version whose texture its deferred raster has not filled
+    /// yet (`deferred.rs`). Never set outside a drain.
+    deferred: bool,
 }
 
 impl Resource {
@@ -87,6 +92,8 @@ pub(super) struct Resources {
     warnings: Vec<String>,
     /// Canvas bytes on the GPU and the order canvases were used in.
     memory: CanvasMemory,
+    /// Canvas versions whose last raster waits for the end of the drain.
+    deferred: Vec<Deferred>,
 }
 
 /// One atlas page as the atlas overlay shows it.
@@ -130,6 +137,7 @@ impl Resources {
             belt: StagingBelt::new(device.clone(), BELT_CHUNK),
             warnings: Vec::new(),
             memory: CanvasMemory::new(pool),
+            deferred: Vec::new(),
         }
     }
 
@@ -241,6 +249,9 @@ impl Resources {
             self.apply_one(device, queue, effects, canvas, &mut encoder, message)
         });
         self.flush_uploads(queue, &mut encoder);
+        // Frames and readbacks see the drained prefix: every raster runs.
+        let flushed = self.flush_deferred(device, queue, effects, canvas);
+        let result = result.and(flushed);
         // Each drain is one step of the canvas use clock; a frame's own
         // canvases are touched after it, in the next step.
         self.memory.end_frame();
@@ -269,6 +280,7 @@ impl Resources {
             document,
             seq,
             update,
+            boundary,
         } = message;
         if self.watermark.0.checked_add(1) != Some(seq.0) {
             return Err(format!(
@@ -276,6 +288,11 @@ impl Resources {
                 self.watermark.0, seq.0
             )
             .into());
+        }
+        if boundary || matches!(update, ResourceUpdate::RetireDocument) {
+            // A frame or readback may name the prefix before this message.
+            self.flush_uploads(queue, encoder);
+            self.flush_deferred(device, queue, effects, canvas)?;
         }
         let (key, bitmap, bearing) = match update {
             ResourceUpdate::RetireDocument => {
@@ -324,6 +341,7 @@ impl Resources {
             ResourceUpdate::Free {
                 key: ResourceKey::Canvas(id),
             } => {
+                self.drop_open(canvas, (document, id));
                 if let Some(version) = self
                     .canvases
                     .get_mut(&(document, id))
@@ -353,6 +371,7 @@ impl Resources {
                 return Ok(());
             }
             ResourceUpdate::ResizeCanvas { id, size } => {
+                self.drop_open(canvas, (document, id));
                 self.resize_canvas(device, canvas, document, id, size, seq);
                 self.watermark = seq;
                 self.enforce_budget(device, queue, canvas);
@@ -416,6 +435,7 @@ impl Resources {
                 born: seq,
                 freed: None,
                 offloaded: None,
+                deferred: false,
             },
         );
         self.watermark = seq;
@@ -478,6 +498,7 @@ impl Resources {
             born: seq,
             freed: None,
             offloaded: None,
+            deferred: false,
         });
     }
 
@@ -488,35 +509,88 @@ impl Resources {
         effects: &Effects,
         canvas: &mut oxreact_canvas::Renderer,
         owner: (DocumentId, NodeId, ResourceSeq),
-        stream: &[u8],
+        stream: &Arc<[u8]>,
     ) -> Result<(), Error> {
         let (document, id, seq) = owner;
         let key = (document, id);
-        self.prepare_submit(device, queue, canvas, key, stream)?;
+        // A canvas this stream samples keeps the pixels it has now: later
+        // submits to it start a new version.
+        for source in oxreact_canvas::canvas_sources(stream)? {
+            if source != id {
+                self.seal((document, source));
+            }
+        }
         let before = self.canvas_states.get(&key).cloned().unwrap_or_default();
+        if oxreact_canvas::reads_canvas_pixels(&before, id, stream)? {
+            self.flush_deferred(device, queue, effects, canvas)?;
+        }
+        self.prepare_submit(device, queue, canvas, key, stream)?;
+        let mut open = self.take_open(key);
+        let prefix = self.watermark;
+        let base = self.base_of(key);
         let mut retried = false;
         loop {
-            let (result, failure) = self.try_submit(device, queue, effects, canvas, key, stream);
+            let (result, failure) = self.try_submit(
+                device,
+                queue,
+                effects,
+                canvas,
+                (key, stream),
+                open.as_mut(),
+                base.as_ref(),
+            );
             let message = match Next::after(failure, retried) {
                 Next::Done => {
-                    if let Some(texture) = result? {
-                        self.add_canvas_version(canvas, document, id, seq, Some(texture));
-                    }
-                    return Ok(());
+                    let pending = match result {
+                        Ok(pending) => pending,
+                        Err(error) => {
+                            // The merged streams before this one still
+                            // stand: the flush replays them.
+                            self.deferred.extend(open);
+                            return Err(error);
+                        }
+                    };
+                    let chain = Chain {
+                        base: base.unwrap_or(Base::Blank([0, 0])),
+                        context: before,
+                        streams: vec![(prefix, stream.clone())],
+                    };
+                    return self.keep_submit(canvas, owner, open, pending, chain);
                 }
-                Next::Fail(failure) => return Err(failure.into_error()),
+                Next::Fail(failure) => {
+                    if let Ok(Some(pending)) = result {
+                        canvas.discard(pending);
+                    }
+                    self.deferred.extend(open);
+                    return Err(failure.into_error());
+                }
                 Next::Retry(_) => {
                     // The playback ran to the end against resources that do
                     // not exist: drop its bitmap and the context it advanced.
+                    if let Ok(Some(pending)) = result {
+                        canvas.discard(pending);
+                    }
                     self.canvas_states.insert(key, before.clone());
                     self.relieve(device, queue, canvas, Some(key));
                     retried = true;
                     continue;
                 }
-                Next::GiveUp(message) => message,
+                Next::GiveUp(message) => {
+                    if let Ok(Some(pending)) = result {
+                        canvas.discard(pending);
+                    }
+                    message
+                }
             };
+            if let Some(deferred) = open {
+                if let Some(pending) = deferred.replay {
+                    canvas.discard(pending);
+                }
+                self.set_deferred_flag(key, deferred.born, false);
+            }
             self.canvas_states.insert(key, before);
             canvas.release_vello();
+            self.mark_deferred_stale();
             let size = self.current_size(key);
             self.add_canvas_version(canvas, document, id, seq, None);
             if let Some(size) = size {
@@ -530,16 +604,108 @@ impl Resources {
         }
     }
 
-    /// One playback of `stream` onto the canvas inside an error scope.
+    /// Record a replayed submit: extend the canvas's open deferred version,
+    /// or start a new version whose raster waits for the end of the drain.
+    fn keep_submit(
+        &mut self,
+        canvas: &mut oxreact_canvas::Renderer,
+        (document, id, seq): (DocumentId, NodeId, ResourceSeq),
+        open: Option<Deferred>,
+        pending: Option<oxreact_canvas::Pending>,
+        chain: Chain,
+    ) -> Result<(), Error> {
+        let key = (document, id);
+        let Some(pending) = pending else {
+            // A zero-sized canvas, or a bitmap that could not come back.
+            if let Some(deferred) = open {
+                self.deferred.push(deferred);
+            }
+            return Ok(());
+        };
+        if let Some(mut deferred) = open {
+            deferred.replay = Some(pending);
+            deferred.last = seq;
+            deferred.chain.streams.extend(chain.streams);
+            self.deferred.push(deferred);
+            return Ok(());
+        }
+        if !pending.needs_raster() {
+            // A state-only submit, or one whose pixels are already final.
+            if let Some(texture) = canvas.finish(pending)? {
+                self.add_canvas_version(canvas, document, id, seq, Some(texture));
+            }
+            return Ok(());
+        }
+        let texture = pending
+            .texture()
+            .cloned()
+            .ok_or("a canvas raster has no target")?;
+        self.add_canvas_version(canvas, document, id, seq, Some(texture));
+        self.set_deferred_flag(key, seq, true);
+        self.deferred.push(Deferred {
+            key,
+            born: seq,
+            last: seq,
+            open: true,
+            replay: Some(pending),
+            chain,
+        });
+        Ok(())
+    }
+
+    /// The pixels a submit to `key` draws over now.
+    fn base_of(&self, (document, id): CanvasKey) -> Option<Base> {
+        let version = self.canvas(document, id, self.watermark)?;
+        match (version.levels.first(), version.blank_size()) {
+            (Some(level), _) => Some(Base::Bitmap(level.texture.clone())),
+            (None, Some(size)) => Some(Base::Blank(size)),
+            // A zero-sized canvas, or a bitmap that could not come back.
+            (None, None) => None,
+        }
+    }
+
+    /// One playback of `stream` onto the canvas inside an error scope,
+    /// extending `open` when the canvas has an open deferred version.
+    #[allow(clippy::too_many_arguments)]
     fn try_submit(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         effects: &Effects,
         canvas: &mut oxreact_canvas::Renderer,
-        (document, id): CanvasKey,
-        stream: &[u8],
-    ) -> (Result<Option<wgpu::Texture>, Error>, Option<Failure>) {
+        ((document, id), stream): (CanvasKey, &[u8]),
+        open: Option<&mut Deferred>,
+        base: Option<&Base>,
+    ) -> (
+        Result<Option<oxreact_canvas::Pending>, Error>,
+        Option<Failure>,
+    ) {
+        let start = match open {
+            Some(deferred) => {
+                let live = deferred
+                    .replay
+                    .take()
+                    .filter(|pending| !pending.is_stale(canvas));
+                let pending = match live {
+                    Some(pending) => pending,
+                    None => match self.rebuild(device, queue, effects, canvas, deferred) {
+                        Ok(pending) => pending,
+                        Err(deferred::Rebuild::Gpu(failure)) => return (Ok(None), Some(failure)),
+                        Err(deferred::Rebuild::Error(error)) => return (Err(error), None),
+                    },
+                };
+                oxreact_canvas::Start::Continue(Box::new(pending))
+            }
+            None => match base {
+                Some(Base::Bitmap(bitmap)) => {
+                    oxreact_canvas::Start::Fresh(oxreact_canvas::Target::Bitmap(bitmap))
+                }
+                Some(Base::Blank(size)) => {
+                    oxreact_canvas::Start::Fresh(oxreact_canvas::Target::Blank(*size))
+                }
+                None => return (Ok(None), None),
+            },
+        };
         let inputs = CanvasInputs {
             document,
             entries: &self.entries,
@@ -550,22 +716,11 @@ impl Resources {
             queue,
             effects,
         };
-        let (bitmap, blank) = match inputs.version(id) {
-            Some(version) => (
-                version.levels.first().map(|level| level.texture.clone()),
-                version.blank_size(),
-            ),
-            None => (None, None),
-        };
-        let target = match (&bitmap, blank) {
-            (Some(bitmap), _) => oxreact_canvas::Target::Bitmap(bitmap),
-            (None, Some(size)) => oxreact_canvas::Target::Blank(size),
-            // A zero-sized canvas, or a bitmap that could not come back.
-            (None, None) => return (Ok(None), None),
-        };
         let state = self.canvas_states.entry((document, id)).or_default();
         scope::scoped(device, || {
-            canvas.submit(document, id, state, target, stream, &inputs)
+            canvas
+                .play(document, id, state, start, stream, &inputs)
+                .map(Some)
         })
     }
 
@@ -1283,5 +1438,222 @@ mod tests {
         let read = gpu.read_canvas(blank, prefix, None).unwrap();
         assert_eq!(read.size, size);
         assert!(read.rgba.iter().all(|&byte| byte == 0));
+    }
+
+    /// putImageData of a `size` gradient at `origin`.
+    fn put_at(origin: [i32; 2], [width, height]: [u32; 2], seed: u8) -> Arc<[u8]> {
+        let mut payload = Vec::new();
+        payload.extend(origin[0].to_le_bytes());
+        payload.extend(origin[1].to_le_bytes());
+        payload.extend(width.to_le_bytes());
+        payload.extend(height.to_le_bytes());
+        for y in 0..height {
+            for x in 0..width {
+                payload.extend([x as u8 ^ seed, y as u8, seed, 255]);
+            }
+        }
+        jcv1(&[(25, payload)])
+    }
+
+    /// The pixel `put_at` writes at canvas position `[x, y]`.
+    fn put_pixel(origin: [i32; 2], [x, y]: [u32; 2], seed: u8) -> [u8; 4] {
+        let [dx, dy] = [x as i32 - origin[0], y as i32 - origin[1]];
+        [dx as u8 ^ seed, dy as u8, seed, 255]
+    }
+
+    fn gpu_tests() -> bool {
+        std::env::var("OXREACT_GPU_TESTS").as_deref() == Ok("1")
+    }
+
+    fn versions(gpu: &StaticRenderer, id: NodeId) -> usize {
+        gpu.resources.canvases[&(DocumentId::ROOT, id)].len()
+    }
+
+    /// Left half seeded `left`, right half `right` (0 = transparent).
+    fn halves(size: [u32; 2], left: u8, right: u8) -> Vec<u8> {
+        let half = size[0] / 2;
+        let mut rgba = Vec::new();
+        for y in 0..size[1] {
+            for x in 0..size[0] {
+                rgba.extend(match (x < half, left, right) {
+                    (true, 0, _) | (false, _, 0) => [0; 4],
+                    (true, seed, _) => put_pixel([0, 0], [x, y], seed),
+                    (false, _, seed) => put_pixel([half as i32, 0], [x, y], seed),
+                });
+            }
+        }
+        rgba
+    }
+
+    #[test]
+    fn submits_to_one_canvas_in_one_drain_make_one_version() {
+        if !gpu_tests() {
+            return;
+        }
+        let mut gpu = pollster::block_on(StaticRenderer::headless()).unwrap();
+        let (sender, updates) = oxreact_types::render::resource_channel();
+        let size = [16, 8];
+        let id = NodeId::new(1, 0).unwrap();
+        sender
+            .send(ResourceUpdate::ResizeCanvas { id, size })
+            .unwrap();
+        for (x, seed) in [(0, 3), (8, 40)] {
+            sender
+                .send(ResourceUpdate::SubmitCanvas {
+                    id,
+                    stream: put_at([x, 0], [8, 8], seed),
+                })
+                .unwrap();
+        }
+        let prefix = gpu.drain_resources(&updates).unwrap();
+        assert_eq!(
+            versions(&gpu, id),
+            2,
+            "the blank resize and one drawn version"
+        );
+        assert!(gpu.resources.deferred.is_empty());
+        assert_eq!(
+            gpu.read_canvas(id, prefix, None).unwrap().rgba,
+            halves(size, 3, 40)
+        );
+    }
+
+    #[test]
+    fn a_watermark_read_keeps_the_prefix_before_it_drawn() {
+        if !gpu_tests() {
+            return;
+        }
+        let mut gpu = pollster::block_on(StaticRenderer::headless()).unwrap();
+        let (sender, updates) = oxreact_types::render::resource_channel();
+        let size = [16, 8];
+        let id = NodeId::new(1, 0).unwrap();
+        sender
+            .send(ResourceUpdate::ResizeCanvas { id, size })
+            .unwrap();
+        sender
+            .send(ResourceUpdate::SubmitCanvas {
+                id,
+                stream: put_at([0, 0], [8, 8], 3),
+            })
+            .unwrap();
+        // A frame commit reads the watermark: its prefix must show the left half only.
+        let framed = sender.watermark();
+        sender
+            .send(ResourceUpdate::SubmitCanvas {
+                id,
+                stream: put_at([8, 0], [8, 8], 40),
+            })
+            .unwrap();
+        let prefix = gpu.drain_resources(&updates).unwrap();
+        assert_eq!(versions(&gpu, id), 3);
+        assert_eq!(
+            gpu.read_canvas(id, framed, None).unwrap().rgba,
+            halves(size, 3, 0)
+        );
+        assert_eq!(
+            gpu.read_canvas(id, prefix, None).unwrap().rgba,
+            halves(size, 3, 40)
+        );
+    }
+
+    #[test]
+    fn a_sampled_canvas_keeps_its_pixels_for_the_canvas_that_sampled_it() {
+        if !gpu_tests() {
+            return;
+        }
+        let mut gpu = pollster::block_on(StaticRenderer::headless()).unwrap();
+        let (sender, updates) = oxreact_types::render::resource_channel();
+        let size = [16, 8];
+        let [source, copy] = [1, 2].map(|slot| NodeId::new(slot, 0).unwrap());
+        for id in [source, copy] {
+            sender
+                .send(ResourceUpdate::ResizeCanvas { id, size })
+                .unwrap();
+        }
+        let submit = |id, stream| {
+            sender
+                .send(ResourceUpdate::SubmitCanvas { id, stream })
+                .unwrap()
+        };
+        submit(source, put_at([0, 0], [8, 8], 3));
+        submit(copy, draw_canvas(source, size));
+        // Both rasters run after this: the copy must still get the first pixels.
+        submit(source, put_at([8, 0], [8, 8], 40));
+        let prefix = gpu.drain_resources(&updates).unwrap();
+        assert_eq!(
+            versions(&gpu, source),
+            3,
+            "sampling sealed the first version"
+        );
+        assert_eq!(
+            gpu.read_canvas(source, prefix, None).unwrap().rgba,
+            halves(size, 3, 40)
+        );
+        assert_eq!(
+            gpu.read_canvas(copy, prefix, None).unwrap().rgba,
+            halves(size, 3, 0)
+        );
+    }
+
+    #[test]
+    fn a_pending_scene_replays_after_vello_is_dropped() {
+        if !gpu_tests() {
+            return;
+        }
+        let mut gpu = pollster::block_on(StaticRenderer::headless()).unwrap();
+        let (sender, updates) = oxreact_types::render::resource_channel();
+        let size = [16, 8];
+        let [source, copy] = [1, 2].map(|slot| NodeId::new(slot, 0).unwrap());
+        for id in [source, copy] {
+            sender
+                .send(ResourceUpdate::ResizeCanvas { id, size })
+                .unwrap();
+        }
+        let submit = |id, stream| {
+            sender
+                .send(ResourceUpdate::SubmitCanvas { id, stream })
+                .unwrap()
+        };
+        submit(source, put_at([0, 0], [8, 8], 3));
+        submit(copy, put_at([8, 0], [8, 8], 40));
+        submit(copy, draw_canvas(source, size));
+        let messages: Vec<_> = updates.try_iter().collect();
+        let StaticRenderer {
+            device,
+            queue,
+            effects,
+            resources,
+            canvas,
+            ..
+        } = &mut gpu;
+        let mut encoder = None;
+        let (first, last) = messages.split_at(4);
+        for message in first.iter().cloned() {
+            resources
+                .apply_one(device, queue, effects, canvas, &mut encoder, message)
+                .unwrap();
+        }
+        assert_eq!(resources.deferred.len(), 2);
+        // What a failed allocation does mid-drain.
+        canvas.release_vello();
+        resources.mark_deferred_stale();
+        for message in last.iter().cloned() {
+            resources
+                .apply_one(device, queue, effects, canvas, &mut encoder, message)
+                .unwrap();
+        }
+        resources.flush_uploads(queue, &mut encoder);
+        resources
+            .flush_deferred(device, queue, effects, canvas)
+            .unwrap();
+        let prefix = resources.watermark;
+        assert_eq!(
+            gpu.read_canvas(source, prefix, None).unwrap().rgba,
+            halves(size, 3, 0)
+        );
+        assert_eq!(
+            gpu.read_canvas(copy, prefix, None).unwrap().rgba,
+            halves(size, 3, 40)
+        );
     }
 }

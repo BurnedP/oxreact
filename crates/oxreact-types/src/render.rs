@@ -415,6 +415,11 @@ pub struct ResourceMessage {
     pub document: DocumentId,
     pub seq: ResourceSeq,
     pub update: ResourceUpdate,
+    /// The stream's watermark was read after the previous message was sent,
+    /// so a frame or a readback may show the prefix that ends just before
+    /// this message. The render thread may defer and merge canvas rasters
+    /// only between two such boundaries.
+    pub boundary: bool,
 }
 
 /// Clones share one ordered stream. The document thread sends worker
@@ -438,6 +443,8 @@ struct ResourceStream {
 struct StreamState {
     seq: ResourceSeq,
     last_document: u64,
+    /// The watermark was read since the last message was sent.
+    observed: bool,
 }
 
 impl Drop for DocumentResources {
@@ -491,9 +498,11 @@ impl ResourceStream {
                 document,
                 seq,
                 update,
+                boundary: state.observed,
             })
             .map_err(|_| ResourceSendError::Disconnected)?;
         state.seq = seq;
+        state.observed = false;
         Ok(seq)
     }
 }
@@ -534,13 +543,18 @@ impl ResourceSender {
         self.0.stream.send(self.document(), update)
     }
 
+    /// The last sequence number sent. Every prefix a frame or a readback
+    /// names comes from here, so reading it also marks the next message as a
+    /// boundary ([`ResourceMessage::boundary`]).
     pub fn watermark(&self) -> ResourceSeq {
-        self.0
+        let mut state = self
+            .0
             .stream
             .state
             .lock()
-            .expect("resource sequence lock poisoned")
-            .seq
+            .expect("resource sequence lock poisoned");
+        state.observed = true;
+        state.seq
     }
 }
 
@@ -755,6 +769,27 @@ mod tests {
         assert_eq!(messages[2].update, ResourceUpdate::RetireDocument);
         assert_ne!(id, sibling.document());
         assert_eq!(root.watermark(), ResourceSeq(3));
+    }
+
+    #[test]
+    fn a_watermark_read_marks_only_the_next_message_as_a_boundary() {
+        let (sender, receiver) = resource_channel();
+        let child = sender.child_document().unwrap();
+        let update = || ResourceUpdate::ResizeCanvas {
+            id: NodeId::from_raw(7),
+            size: [2, 3],
+        };
+        sender.send(update()).unwrap();
+        sender.send(update()).unwrap();
+        assert_eq!(sender.watermark(), ResourceSeq(2));
+        // Documents share one stream: a read through either marks it.
+        child.send(update()).unwrap();
+        sender.send(update()).unwrap();
+        assert_eq!(child.watermark(), ResourceSeq(4));
+        assert_eq!(child.watermark(), ResourceSeq(4));
+        sender.send(update()).unwrap();
+        let boundaries: Vec<_> = receiver.try_iter().map(|m| m.boundary).collect();
+        assert_eq!(boundaries, [false, false, true, false, true]);
     }
 
     #[test]

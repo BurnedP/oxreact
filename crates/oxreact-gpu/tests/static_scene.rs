@@ -417,6 +417,7 @@ fn resources_carry_atlas_pixels_and_glyph_bearings_across_frames() {
     assert!(
         gpu.apply_resources([ResourceMessage {
             document: oxreact_types::DocumentId::ROOT,
+            boundary: true,
             seq: ResourceSeq(freed.0 + 2),
             update: ResourceUpdate::Free {
                 key: ResourceKey::Glyph(glyph)
@@ -523,6 +524,7 @@ fn freed_images_retire_without_disturbing_frames_at_older_prefixes_or_later_uplo
         assert!(
             gpu.apply_resources([ResourceMessage {
                 document: oxreact_types::DocumentId::ROOT,
+                boundary: true,
                 seq,
                 update: ResourceUpdate::Free {
                     key: ResourceKey::Image(key)
@@ -1318,6 +1320,9 @@ fn canvas_readback_observes_the_requested_bitmap_version_and_pads_outside() {
             stream: canvas_stream(&records),
         })
         .unwrap();
+    // Readbacks name prefixes the watermark reported; reading it keeps
+    // this prefix's version apart from what follows.
+    send.watermark();
     let reset = send
         .send(ResourceUpdate::ResizeCanvas { id, size: [3, 2] })
         .unwrap();
@@ -1491,6 +1496,7 @@ fn canvas_draws_ordered_sources_and_keeps_previous_prefixes() {
             )]),
         })
         .unwrap();
+    resources.watermark();
     let copied = resources
         .send(ResourceUpdate::SubmitCanvas {
             id: copy,
@@ -1502,6 +1508,7 @@ fn canvas_draws_ordered_sources_and_keeps_previous_prefixes() {
             )]),
         })
         .unwrap();
+    resources.watermark();
     let [paint, set] = canvas_paint([0, 0, 255, 255]);
     let self_copy = resources
         .send(ResourceUpdate::SubmitCanvas {
@@ -1514,18 +1521,22 @@ fn canvas_draws_ordered_sources_and_keeps_previous_prefixes() {
             ]),
         })
         .unwrap();
+    resources.watermark();
     let resized = resources
         .send(ResourceUpdate::ResizeCanvas { id, size: [10, 10] })
         .unwrap();
+    resources.watermark();
     let reset = resources
         .send(ResourceUpdate::SubmitCanvas {
             id,
             stream: canvas_stream(&[(14, canvas_rect([0.0, 0.0, 10.0, 10.0]))]),
         })
         .unwrap();
+    resources.watermark();
     let zero = resources
         .send(ResourceUpdate::ResizeCanvas { id, size: [0, 10] })
         .unwrap();
+    resources.watermark();
     let freed = resources
         .send(ResourceUpdate::Free {
             key: ResourceKey::Canvas(id),
@@ -1573,6 +1584,11 @@ fn retained_canvas_images_use_the_latest_ordered_bitmap_after_replacement() {
         })
         .unwrap()
     };
+    // Each prefix read below comes from a watermark read, as readbacks do.
+    let observed = |seq| {
+        send.watermark();
+        seq
+    };
     let copy = || {
         send.send(ResourceUpdate::SubmitCanvas {
             id: destination,
@@ -1584,15 +1600,15 @@ fn retained_canvas_images_use_the_latest_ordered_bitmap_after_replacement() {
         .unwrap()
     };
     paint(RED);
-    let first = copy();
-    let retained = copy();
+    let first = observed(copy());
+    let retained = observed(copy());
     paint(BLUE);
-    let replaced = copy();
+    let replaced = observed(copy());
     send.send(ResourceUpdate::Free {
         key: ResourceKey::Canvas(source),
     })
     .unwrap();
-    let freed = copy();
+    let freed = observed(copy());
     assert_eq!(gpu.drain_resources(&updates).unwrap(), freed);
     for (prefix, color) in [
         (first, RED),
@@ -2793,6 +2809,7 @@ fn drag_image_overlay_composites_translucently_without_invalidating_tiles() {
     }
     gpu.apply_resources([ResourceMessage {
         document: child_doc,
+        boundary: true,
         seq: ResourceSeq(1),
         update: ResourceUpdate::PutImage {
             key: image_key,
